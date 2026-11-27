@@ -342,8 +342,15 @@ if __name__ == "__main__":
     texts = _load_corpus_texts(data.corpus, docnos)
     print(f"corpus texts loaded: {len(texts)}")
 
-    eval_dataset = pt.get_dataset(data.eval_ds)
-    print("eval dataset loaded")
+    if data.eval_ds:
+        eval_dataset = pt.get_dataset(data.eval_ds)
+        eval_queries = eval_dataset.get_topics(data.eval_split)
+        eval_qrels = eval_dataset.get_qrels(data.eval_split)
+        print(f"eval dataset loaded: {len(eval_queries)} queries, {len(eval_qrels)} qrels")
+    else:
+        eval_dataset = None
+        eval_queries = None
+        eval_qrels = None
 
     # reproducibility
     torch.manual_seed(0)
@@ -361,6 +368,8 @@ if __name__ == "__main__":
         valid_every=train.valid_every,
         patience=train.patience,
         metric=train.metric,
+        eval_queries=eval_queries,
+        eval_qrels=eval_qrels,
         encode_batch_size=train.encode_batch_size,
         checkpoint_dir=train.checkpoint_dir,
         resume=train.resume,
@@ -375,6 +384,8 @@ if __name__ == "__main__":
         valid_every=train.valid_every,
         patience=train.patience,
         metric=train.metric,
+        eval_queries=eval_queries,
+        eval_qrels=eval_qrels,
         encode_batch_size=train.encode_batch_size,
         checkpoint_dir=train.checkpoint_dir,
         resume=train.resume,
