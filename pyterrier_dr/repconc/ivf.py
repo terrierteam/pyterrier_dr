@@ -19,7 +19,7 @@ approximate dot-product (ADC) search.
 import faiss
 import numpy as np
 
-__all__ = ["pack_pq_codes", "build_faiss_index", "rebuild_faiss_index"]
+__all__ = ["pack_pq_codes", "unpack_pq_codes", "build_faiss_index", "rebuild_faiss_index"]
 
 
 def pack_pq_codes(codes: np.ndarray, nbits: int) -> np.ndarray:
@@ -43,6 +43,37 @@ def pack_pq_codes(codes: np.ndarray, nbits: int) -> np.ndarray:
             out[:, byte_idx] |= (((v >> b) & 1).astype(np.uint8)) << bit_in_byte
         bit_cursor += nbits
     return out.reshape(-1)
+
+
+def unpack_pq_codes(packed: np.ndarray, M: int, nbits: int) -> np.ndarray:
+    """Inverse of :func:`pack_pq_codes`: expand a FAISS bit-packed code
+    layout back to ``[N, M]`` codes (values in ``[0, 2**nbits)``).
+
+    ``packed`` is the bit-packed ``uint8`` layout produced by FAISS's
+    ``sa_encode`` / :func:`pack_pq_codes` when ``nbits < 8`` — either flat
+    (length ``N * code_size``) or 2-D ``[N, code_size]``. Returns ``[N, M]``
+    uint8. Only meaningful for ``nbits < 8`` (for ``nbits >= 8`` FAISS stores
+    one/two full bytes per code and does not bit-pack, so there is nothing to
+    unpack).
+    """
+    if nbits >= 8:
+        raise ValueError("unpack_pq_codes is only for nbits < 8 (no bit-packing)")
+    packed = np.ascontiguousarray(packed, dtype=np.uint8)
+    code_size = (M * nbits + 7) // 8
+    if packed.ndim == 1:
+        packed = packed.reshape(-1, code_size)
+    N = packed.shape[0]
+    out = np.zeros((N, M), dtype=np.uint8)
+    bit_cursor = 0
+    for m in range(M):
+        v = np.zeros(N, dtype=np.uint32)
+        for b in range(nbits):
+            byte_idx = (bit_cursor + b) // 8
+            bit_in_byte = (bit_cursor + b) % 8
+            v |= ((packed[:, byte_idx] >> bit_in_byte) & 1).astype(np.uint32) << b
+        out[:, m] = v
+        bit_cursor += nbits
+    return out
 
 
 def build_faiss_index(

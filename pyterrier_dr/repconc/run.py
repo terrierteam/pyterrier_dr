@@ -34,6 +34,7 @@ import pyterrier as pt
 import torch
 
 from pyterrier_dr.repconc import RepCONCTrainer
+from pyterrier_dr.repconc.losses import paper_lambda
 
 torch.set_float32_matmul_precision('high')
 
@@ -117,10 +118,14 @@ class TrainingConfig:
     lr_centroid: float
     lambda_mse: float | None
     hardneg_topk: int | None
+    hardneg_pool: int
+    hardneg_per_query: int
+    valid_topk: int
     valid_every: int
     patience: int
     metric: str
     pairs_cap: int | None
+    candidate_scope: str
     # stage 2
     stage2: bool
     stage2_epochs: int
@@ -158,10 +163,16 @@ def add_training_args(parser: argparse.ArgumentParser):
     p.add_argument("--M", type=int, default=48)
     p.add_argument("--nbits", type=int, default=8)
     p.add_argument("--pq-sample-size", type=int, default=159_744)
-    p.add_argument("--pairs-cap", type=int, default=2_000_000)
+    p.add_argument("--pairs-cap", type=int, default=2_000_000,
+                   help="maximum number of training docpairs to use "
+                        "(0 = no cap; the official trains on the full set)")
     p.add_argument("--stage1-epochs", type=int, default=1)
     p.add_argument("--stage1-steps", type=int, default=None)
-    p.add_argument("--stage1-batch-size", type=int, default=256)
+    p.add_argument("--stage1-batch-size", type=int, default=1024,
+                   help="stage-1 queries per step. With in-batch negatives every "
+                        "batch positive is a candidate for every query, so the "
+                        "effective candidate set grows with this (official: 4096). "
+                        "The encoder forward is still chunked by --encode-batch-size.")
     p.add_argument("--encode-batch-size", type=int, default=64,
                    help="chunk size for encoder forward passes during training. The training "
                         "batch (stage1/stage2-batch-size) is unaffected; this only controls how "
@@ -174,9 +185,26 @@ def add_training_args(parser: argparse.ArgumentParser):
     p.add_argument("--lr-centroid", type=float, default=2e-4,
                    help="stage 1 centroid LR (paper default; the official script uses 5e-4)")
     p.add_argument("--lambda-mse", type=float, default=None,
-                   help="clustering loss weight (default: the paper's value for M; the official script uses 1e-4)")
-    p.add_argument("--hardneg-topk", type=int, default=None,
-                   help="keep only the top-k non-positive candidates per query as negatives (official dynamic_topk_hard_negative)")
+                   help="clustering loss weight (default: 1e-4, the official script's "
+                        "mse_loss_weight; use --paper-lambda for the paper's value for M)")
+    p.add_argument("--paper-lambda", action="store_true", default=False,
+                   help="use the paper's lambda for M (e.g. 0.05 for M=48/32/24) "
+                        "instead of the official 1e-4")
+    p.add_argument("--hardneg-topk", type=int, default=11,
+                   help="keep only the top-k most similar mined hard negatives per query "
+                        "active (official dynamic_topk_hard_negative = 11; 0/None disables)")
+    p.add_argument("--hardneg-pool", type=int, default=200,
+                   help="mining retrieval depth per query from the warm-up index (official: 200)")
+    p.add_argument("--hardneg-per-query", type=int, default=11,
+                   help="hard negatives sampled per query (official: 11; 0 disables mining)")
+    p.add_argument("--candidate-scope", choices=["own", "batch"], default="own",
+                   help="which batch documents are candidates in each query's stage-1 ranking "
+                        "loss: 'own' = in-batch positives + the row's own explicit and mined "
+                        "hard negatives; 'batch' = every document of the batch for every query "
+                        "(the official composition, incl. the other rows' hard negatives)")
+    p.add_argument("--valid-topk", type=int, default=100,
+                   help="warm-up retrieval depth per validation query when building the "
+                        "small stage-1 validation corpus (official 4_gen_valid_set.sh: 100)")
     p.add_argument("--valid-every", type=int, default=500)
     p.add_argument("--patience", type=int, default=5)
     p.add_argument("--metric", default="nDCG@10", choices=["nDCG@10", "RR@10", "R@1000"])
@@ -187,8 +215,8 @@ def add_training_args(parser: argparse.ArgumentParser):
     p.add_argument("--stage2-batch-size", type=int, default=128)
     p.add_argument("--lr-query", type=float, default=2e-6, help="stage 2 encoder LR (official)")
     p.add_argument("--lr-centroid-s2", type=float, default=2e-5, help="stage 2 centroid LR (official)")
-    p.add_argument("--dynamic-negs", type=int, default=10,
-                   help="dynamic negatives per query in stage 2 (official uses 200)")
+    p.add_argument("--dynamic-negs", type=int, default=200,
+                   help="dynamic negatives per query in stage 2 (official: 200)")
     p.add_argument("--nlist", type=int, default=1, help="IVF clusters for the final index (1 = flat PQ)")
     p.add_argument("--nprobe", type=int, default=10, help="IVF probes for the final index")
     p.add_argument("--no-reencode", action="store_true", default=False,
@@ -223,22 +251,35 @@ def parse_args():
         test_ds=args.test_ds,
         test_split=args.test_split,
     )
+    # clustering-loss weight: explicit --lambda-mse wins, then --paper-lambda
+    # (the paper's value for M), else the official script's 1e-4
+    if args.lambda_mse is not None:
+        lambda_mse = args.lambda_mse
+    elif args.paper_lambda:
+        lambda_mse = paper_lambda(args.M)
+    else:
+        lambda_mse = 1e-4
+
     train = TrainingConfig(
         M=args.M,
         nbits=args.nbits,
         pq_sample_size=args.pq_sample_size,
-        pairs_cap=args.pairs_cap,
+        pairs_cap=(args.pairs_cap if args.pairs_cap > 0 else None),
         stage1_epochs=args.stage1_epochs,
         stage1_steps=args.stage1_steps,
         stage1_batch_size=args.stage1_batch_size,
         encode_batch_size=args.encode_batch_size,
         lr_encoder=args.lr_encoder,
         lr_centroid=args.lr_centroid,
-        lambda_mse=args.lambda_mse,
-        hardneg_topk=args.hardneg_topk,
+        lambda_mse=lambda_mse,
+        hardneg_topk=args.hardneg_topk if args.hardneg_topk > 0 else None,
+        hardneg_pool=args.hardneg_pool,
+        hardneg_per_query=args.hardneg_per_query,
+        valid_topk=args.valid_topk,
         valid_every=args.valid_every,
         patience=args.patience,
         metric=args.metric,
+        candidate_scope=args.candidate_scope,
         stage2=args.stage2,
         stage2_epochs=args.stage2_epochs,
         stage2_steps=args.stage2_steps,
@@ -278,7 +319,12 @@ def _load_corpus_texts(corpus_ds: str, docnos: list[str]) -> dict[str, str]:
 
 
 def _triples_iter(queries, docpairs, texts: dict[str, str], pairs_cap: int | None) -> Iterator[dict]:
-    """Stage-1 text triples from docpairs + corpus texts."""
+    """Stage-1 text triples from docpairs + corpus texts.
+
+    The document identifiers (``pos_docno``/``neg_docnos``) are carried
+    along: they enable hard-negative mining, false-negative masking and the
+    small re-encoded validation corpus in :meth:`RepCONCTrainer.train_stage1`.
+    """
     qdict: dict[str, str] = {}
     for query in queries:
         qdict[query.query_id] = query.text
@@ -288,7 +334,8 @@ def _triples_iter(queries, docpairs, texts: dict[str, str], pairs_cap: int | Non
         query = qdict.get(dp.query_id)
         if pos is None or neg is None or query is None:
             continue
-        yield {'qid': dp.query_id, 'query': query, 'doc_id_a': pos, 'doc_id_b': neg}
+        yield {'qid': dp.query_id, 'query': query, 'doc_id_a': pos, 'doc_id_b': neg,
+               'pos_docno': dp.doc_id_a, 'neg_docnos': [dp.doc_id_b]}
         count += 1
         if pairs_cap is not None and count >= pairs_cap:
             break
@@ -365,12 +412,24 @@ if __name__ == "__main__":
         lr_centroid=train.lr_centroid,
         lambda_mse=train.lambda_mse,
         hardneg_topk=train.hardneg_topk,
+        hardneg_pool=train.hardneg_pool,
+        hardneg_per_query=train.hardneg_per_query,
+        candidate_scope=train.candidate_scope,
+        valid_topk=train.valid_topk,
         valid_every=train.valid_every,
         patience=train.patience,
         metric=train.metric,
         eval_queries=eval_queries,
         eval_qrels=eval_qrels,
         encode_batch_size=train.encode_batch_size,
+        # corpus texts: needed to resolve mined hard negatives to texts and
+        # to build/re-encode the small stage-1 validation corpus
+        corpus_texts=texts,
+        # cache mined hard-negative pools in the (shared) target dir, so a
+        # stage-2 rerun of the same data does not re-mine
+        hardneg_file=os.path.join(data.target_dir,
+                                  f"hardnegs_M{train.M}_nbits{train.nbits}_"
+                                  f"pool{train.hardneg_pool}_k{train.hardneg_per_query}.npz"),
         checkpoint_dir=train.checkpoint_dir,
         resume=train.resume,
     )

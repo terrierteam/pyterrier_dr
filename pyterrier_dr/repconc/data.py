@@ -15,6 +15,19 @@ dynamically at each step from the current PQ index.
 The field names (``query``, ``doc_id_a``, ``doc_id_b``) follow the JPQ
 convention; in stage one the ``doc_id_*`` values are document *texts*, not
 identifiers.
+
+Stage-one items may additionally carry the document *identifiers*::
+
+    {"pos_docno": str, "neg_docnos": [str, ...]}
+
+When present, the trainer (a) mines per-query hard negatives from the
+warm-up PQ index (top-k retrieval, sampled; the official
+``run_extract_hardneg`` convention), (b) masks in-batch and mined documents
+that are positives of the query (false-negative / duplicate masking, from
+the training qrels), and (c) validates on a small re-encoded candidate
+corpus. Without docnos these mechanisms are disabled (in-batch negatives
+still apply). The trainer fills in ``hardneg_docnos`` / ``hardneg_texts``
+lists (aligned, mined documents) on each item.
 """
 
 from typing import Any, Iterable, List, Union
@@ -50,8 +63,16 @@ def _check_item(item: Any, stage: int) -> dict:
         for neg in negs:
             if not isinstance(neg, str) or not neg:
                 raise ValueError(f"stage 1 'doc_id_b' entries must be non-empty strings: {item!r}")
-        return {"qid": item.get("qid"), "query": item["query"],
-                "pos": pos, "negs": list(negs)}
+        out = {"qid": item.get("qid"), "query": item["query"],
+               "pos": pos, "negs": list(negs)}
+        if "pos_docno" in item and item["pos_docno"] is not None:
+            out["pos_docno"] = str(item["pos_docno"])
+        if "neg_docnos" in item and item["neg_docnos"] is not None:
+            nd = item["neg_docnos"]
+            if isinstance(nd, (str, int)):
+                nd = [nd]
+            out["neg_docnos"] = [str(x) for x in nd]
+        return out
     # stage 2: doc_id_a is a docno
     if not isinstance(item["doc_id_a"], (str, int)):
         raise ValueError(f"stage 2 'doc_id_a' (docno) must be a string or int: {item!r}")
@@ -61,7 +82,9 @@ def _check_item(item: Any, stage: int) -> dict:
 def normalize_stage1(triples: Iterable[dict]) -> List[dict]:
     """Validate and normalise stage-one text triples.
 
-    Returns a list of ``{"qid", "query", "pos": str, "negs": list[str]}``.
+    Returns a list of ``{"qid", "query", "pos": str, "negs": list[str]}``,
+    plus ``"pos_docno"`` / ``"neg_docnos"`` when the input items carry them
+    (see the module docstring).
     """
     return [_check_item(t, 1) for t in triples]
 

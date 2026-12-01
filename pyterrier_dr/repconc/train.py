@@ -6,7 +6,16 @@ with constrained (Sinkhorn) clustering:
 * **Stage 1** (:meth:`RepCONCTrainer.train_stage1`) jointly optimises the
   (bi)encoder and the PQ centroids on *text triples*, minimising the
   ranking loss on quantised documents plus the (weighted) clustering loss
-  (paper Eqs. 8-10), with Sinkhorn-constrained assignments.
+  (paper Eqs. 8-10), with Sinkhorn-constrained assignments. Candidates per
+  query (all quantised in a *single* Sinkhorn batch, official behaviour):
+  its positive, the *other* positives of the batch (in-batch negatives),
+  its explicit random negatives, and mined hard negatives (top-``pool``
+  retrieval per query from the warm-up PQ index, sampled down to
+  ``hardneg_per_query``; the official ``run_extract_hardneg`` convention).
+  In-batch/explicit/mined documents that are positives of the query
+  (training qrels) are masked out (false-negative / duplicate masking), and
+  only the ``hardneg_topk`` most-similar mined hard negatives stay active
+  (the official ``dynamic_topk_hard_negative``).
 * **Stage 2** (:meth:`RepCONCTrainer.train_stage2`) fine-tunes with *fixed*
   document codes (argmin under the stage-1 centroids) and dynamic negatives
   retrieved from the current PQ index (the paper's optional second stage,
@@ -20,11 +29,16 @@ Conventions and documented deviations:
 * The fixed OPQ rotation and initial centroids come from a warm-up that
   reuses :class:`pyterrier_dr.jpq.pq.ProductQuantizerFAISSIndexPQOPQ`
   (the official warm-up does the same: faiss OPQ+PQ on a corpus sample).
-* Stage-1 negatives: all documents of the batch (each query's positive plus
-  its explicit negatives) are quantised in a *single* Sinkhorn batch, and
-  in-batch negatives are included (official behaviour). There is no
-  false-negative masking. ``hardneg_topk`` implements the official
-  ``dynamic_topk_hard_negative`` masking.
+* Stage-1 validation (when ``corpus_texts`` and eval data are provided) is
+  run on a *small candidate corpus*: the union of the top-``valid_topk``
+  warm-up retrievals for the validation queries (the official
+  ``4_gen_valid_set.sh`` convention). At every validation that corpus is
+  re-encoded with the *current* encoder and re-assigned to the *current*
+  centroids — the warm-up vectors/codes become stale as training
+  progresses, and validating with them biases early stopping (the official
+  code re-encodes its small valid corpus each eval). Without ``corpus_texts``
+  (or in stage 2, where codes are fixed by design) the full corpus with
+  the stage-fixed codes is validated instead.
 * Final index codes are the *unconstrained* argmin assignments (the official
   evaluation loads the model with ``use_constraint=False``); the constraint
   is applied only during training.
@@ -33,6 +47,11 @@ Conventions and documented deviations:
   convention); otherwise the :class:`~pyterrier_dr.flex.flex.FlexIndex`
   vectors (from the *pre-training* encoder) are used, as FlexIndex stores
   vectors, not text.
+* The CLI default clustering-loss weight is ``1e-4`` (the official script's
+  ``mse_loss_weight``); the trainer API default remains
+  :func:`pyterrier_dr.repconc.losses.paper_lambda` (paper §4.1: 0.05 for
+  M=48/32/24). The paper itself warns that a too-large lambda lets the MSE
+  loss dominate the training process and harm ranking effectiveness.
 * Learning rates default to the paper's (§4.1: encoder 5e-6, centroids
   2e-4 for stage 1); the official script uses 2e-5 / 5e-4 (stage 1) and
   2e-6 / 2e-5 (stage 2) — all overridable. Stage 2 trains the query side
@@ -55,6 +74,7 @@ import faiss
 import numpy as np
 import pandas as pd
 import torch
+import torch.nn.functional as F
 
 import pyterrier as pt
 from ir_measures import RR, Recall, nDCG
@@ -70,7 +90,7 @@ from pyterrier_dr.util import ensure_faiss_omp_compat, infer_device
 from .checkpointing import _load_checkpoint, _save_checkpoint
 from .data import get_dataloader, normalize_stage1, normalize_stage2
 from .index import RepCONCIndex
-from .ivf import pack_pq_codes
+from .ivf import pack_pq_codes, unpack_pq_codes
 from .losses import clustering_loss, paper_lambda, ranking_loss, straight_through
 from .model import RepCONCModel
 from .pq import RepCONCPQ
@@ -107,10 +127,58 @@ def _argmin_codes_np(x_rot: np.ndarray, centroids: np.ndarray,
     index.is_trained = True
     faiss.copy_array_to_vector(np.ascontiguousarray(centroids, dtype=np.float32).reshape(-1),
                                index.pq.centroids)
+    # NB: faiss's sa_encode stores nbits<8 codes bit-packed (code_size =
+    # ceil(M*nbits/8) bytes per vector) and nbits>8 codes as two bytes per
+    # code, so the raw chunk must be expanded to [b, M] before it fits the
+    # output buffer (only nbits == 8 is returned as [b, M] uint8 directly).
     codes = np.empty((N, M), dtype=code_type_from_Ks(K))
     for i in range(0, N, batch_size):
-        codes[i:i + batch_size] = index.sa_encode(np.ascontiguousarray(x_rot[i:i + batch_size]))
+        chunk = index.sa_encode(np.ascontiguousarray(x_rot[i:i + batch_size]))
+        if nbits < 8:
+            chunk = unpack_pq_codes(chunk, M, nbits)
+        elif nbits > 8:
+            chunk = np.ascontiguousarray(chunk).view(np.uint16)
+        codes[i:i + batch_size] = chunk
     return codes
+
+
+def _build_qrels_by_qid(items: list[dict]) -> dict[str, set[str]] | None:
+    """``qid -> set of positive docnos`` (the training qrels) from stage-1
+    items, or None if the items carry no ``pos_docno``."""
+    if not any("pos_docno" in it for it in items):
+        return None
+    out: dict[str, set[str]] = {}
+    for it in items:
+        qid = it.get("qid")
+        if qid is not None and "pos_docno" in it:
+            out.setdefault(qid, set()).add(it["pos_docno"])
+    return out
+
+
+def _hardneg_topk_mask(sims: torch.Tensor, mask: torch.Tensor,
+                       hard_cols: list[list[int]], k: int | None) -> torch.Tensor:
+    """Keep, per row, only the top-``k`` mined hard-negative candidates
+    (the official ``dynamic_topk_hard_negative`` mechanism).
+
+    ``sims`` is ``[Ntot, B]`` (doc x query), ``mask`` the static candidate
+    mask of the same shape, and ``hard_cols[b]`` the flat document indices of
+    row ``b``'s hard-negative block. The top-k selection is made on the
+    *detached* similarities (as in the official code) and only intersects the
+    returned mask, so already-inactive candidates stay inactive.
+    """
+    if k is None or k <= 0:
+        return mask
+    out = None
+    for b, cols in enumerate(hard_cols):
+        if not cols:
+            continue
+        if out is None:
+            out = mask.clone()
+        kk = min(k, len(cols))
+        keep = torch.zeros(len(cols), dtype=torch.bool, device=sims.device)
+        keep[sims[cols, b].detach().topk(kk).indices] = True
+        out[cols, b] &= keep
+    return mask if out is None else out
 
 
 class RepCONCTrainer:
@@ -186,6 +254,12 @@ class RepCONCTrainer:
         self._stage: str | None = None
         self._step: int = 0
         self._best_metric: float = float("-inf")
+
+        # stage-1 mining / validation state (set by train_stage1)
+        self._qrels_by_qid: dict[str, set[str]] | None = None   # qid -> positive docnos
+        self._val_positions: np.ndarray | None = None           # small validation corpus (index positions)
+        self._val_docnos: list[str] | None = None
+        self._val_texts: list[str | None] | None = None
         logger.info(f"[RepCONCTrainer init] d={self.d} M={self.M} nbits={self.nbits} device={self.device}")
 
     # ------------------------------------------------------------------ warm-up
@@ -237,7 +311,7 @@ class RepCONCTrainer:
         lr_encoder: float = 5e-6,
         lr_centroid: float = 2e-4,
         lambda_mse: float | None = None,
-        hardneg_topk: int | None = None,
+        hardneg_topk: int | None = 11,
         temperature: float = 1.0,
         eval_queries: pd.DataFrame | None = None,
         eval_qrels: pd.DataFrame | None = None,
@@ -247,15 +321,29 @@ class RepCONCTrainer:
         checkpoint_dir: str | None = None,
         resume: bool = False,
         encode_batch_size: int = 256,
+        corpus_texts: dict[str, str] | None = None,
+        hardneg_pool: int = 200,
+        hardneg_per_query: int = 11,
+        valid_topk: int = 100,
+        hardneg_file: str | None = None,
+        candidate_scope: str = "own",
     ) -> float:
         """Stage-1 training: encoder + centroids, ranking + clustering loss.
 
         Args:
             triples: stage-1 text triples, each
                 ``{"qid"?: str, "query": str, "doc_id_a": <positive text>,
-                "doc_id_b": <negative text> | [<negative text>, ...]}``.
-            batch_size: queries per training step (all of a batch's documents
-                are quantised in a single Sinkhorn batch). Defaults to 32.
+                "doc_id_b": <negative text> | [<negative text>, ...]}``;
+                ``"pos_docno"`` / ``"neg_docnos"`` (document identifiers)
+                may be included to enable hard-negative mining and
+                false-negative masking.
+            batch_size: queries per training step. All of a batch's documents
+                (positives, explicit negatives, mined hard negatives) are
+                quantised in a *single* Sinkhorn batch, and every positive of
+                the batch is a candidate for every query (in-batch
+                negatives). Defaults to 32; with in-batch negatives the
+                effective candidate set grows with the batch, so the
+                official 4096 (or at least 1024) matters.
             epochs: number of passes over ``triples`` (used unless
                 ``total_steps`` is given). Defaults to 1.
             total_steps: explicit step budget (overrides ``epochs``).
@@ -264,11 +352,11 @@ class RepCONCTrainer:
             lr_centroid: learning rate for the PQ centroids. Defaults to
                 2e-4 (paper; the official script uses 5e-4).
             lambda_mse: clustering-loss weight (paper Eq. 8). Defaults to
-                :func:`pyterrier_dr.repconc.losses.paper_lambda` for ``M``
-                (the official script default is 1e-4).
+                :func:`pyterrier_dr.repconc.losses.paper_lambda` for ``M``;
+                the official script uses 1e-4 (and so does the CLI).
             hardneg_topk: if set, only the ``hardneg_topk`` most similar
-                non-positive documents per query remain active negatives
-                (the official ``dynamic_topk_hard_negative``).
+                mined hard negatives per query remain active (the official
+                ``dynamic_topk_hard_negative``; the official value is 11).
             temperature: similarity temperature (the official default is 1).
             eval_queries / eval_qrels: validation data (``qid``/``query`` and
                 ``qid``/``docno``/``label``). Qrels are filtered to the
@@ -285,6 +373,29 @@ class RepCONCTrainer:
                 a temporary directory is used (deleted at exit).
             resume: resume from ``last.pt`` in ``checkpoint_dir`` if present.
             encode_batch_size: batch size for the biencoder's text encoding.
+            corpus_texts: ``docno -> text`` map for the index documents.
+                When provided together with items that carry docnos, mined
+                hard negatives are resolved to texts; when provided together
+                with eval data, stage-1 validation runs on a small
+                re-encoded candidate corpus (see the module docstring).
+            hardneg_pool: top-k retrieval depth per query when mining hard
+                negatives from the warm-up index (official: 200).
+            hardneg_per_query: number of hard negatives sampled per query
+                (official: 11; ``0`` disables mining).
+            valid_topk: warm-up retrieval depth per validation query when
+                building the small validation corpus
+                (official ``4_gen_valid_set.sh``: 100).
+            hardneg_file: where to cache the mined hard-negative pools
+                (``.npz``); loaded if present and consistent, written
+                otherwise. If None, no caching.
+            candidate_scope: which documents of the batch are candidates in
+                each query's ranking loss. ``"own"`` (default): the in-batch
+                positives, the row's own explicit negatives and its mined
+                hard negatives. ``"batch"``: *every* document of the batch is
+                a candidate for every query — the official composition, which
+                also includes the other rows' hard negatives as extra
+                in-batch negatives. False-negative / duplicate masking
+                applies to both scopes.
 
         Returns:
             The best validation metric achieved (``-inf`` if no eval data).
@@ -293,9 +404,15 @@ class RepCONCTrainer:
             self._warmup()
         if lambda_mse is None:
             lambda_mse = paper_lambda(self.M)
+        if candidate_scope not in ("own", "batch"):
+            raise ValueError(f"candidate_scope must be 'own' or 'batch', got {candidate_scope!r}")
         items = normalize_stage1(triples)
         if not items:
             raise ValueError("stage 1 training data is empty")
+
+        self._qrels_by_qid = _build_qrels_by_qid(items)
+        self._setup_hardnegs(items, corpus_texts, hardneg_pool, hardneg_per_query,
+                             hardneg_file, encode_batch_size)
 
         optimizer = torch.optim.AdamW([
             {"params": self.model.encoder_parameters(), "lr": lr_encoder},
@@ -319,20 +436,31 @@ class RepCONCTrainer:
                 best_metric, self._step = bm, st
                 logger.info(f"[CKPT] Resumed from {last_path}: step={st}, best={best_metric:.6f}")
 
+        self._val_positions = None  # stage 1 owns the small validation corpus
         eval_queries, eval_qrels = prepare_validation_data(eval_queries, eval_qrels, self._docnos)
         if eval_queries is None or eval_qrels is None:
             logger.warning("[RepCONC][stage1] no eval data: validation and early stopping disabled")
+        elif corpus_texts is not None:
+            self._prepare_validation_corpus(eval_queries, eval_qrels, valid_topk, corpus_texts, encode_batch_size)
+        else:
+            logger.warning("[RepCONC][stage1] no corpus_texts: validating with the (stale) "
+                           "warm-up vectors/codes; pass corpus_texts for the official "
+                           "small re-encoded validation corpus")
 
         loader = get_dataloader(items, batch_size, shuffle=True, seed=self.seed)
         n_steps = total_steps if total_steps is not None else epochs * max(1, math.ceil(len(items) / batch_size))
+        n_hn = sum(len(it.get("hardneg_docnos", [])) for it in items)
         logger.info(f"[RepCONC][stage1] {len(items)} triples, batch={batch_size}, steps={n_steps}, "
-                    f"lambda_mse={lambda_mse}, hardneg_topk={hardneg_topk}")
+                    f"lambda_mse={lambda_mse}, hardneg_topk={hardneg_topk}, "
+                    f"candidate_scope={candidate_scope}, hardnegs={n_hn} "
+                    f"({n_hn / len(items):.2f}/item)")
 
         try:
             best_metric = self._train_loop(
                 n_steps, loader, optimizer,
                 lambda batch: self._stage1_step(batch, optimizer, temperature, lambda_mse,
-                                                hardneg_topk, encode_batch_size),
+                                                hardneg_topk, encode_batch_size,
+                                                candidate_scope),
                 tag="stage1", eval_queries=eval_queries, eval_qrels=eval_qrels,
                 valid_every=valid_every, patience=patience, metric=metric,
                 checkpoint_dir=checkpoint_dir, best_metric=best_metric,
@@ -343,18 +471,48 @@ class RepCONCTrainer:
 
     def _stage1_step(self, batch: list[dict], optimizer: torch.optim.Optimizer,
                      temperature: float, lambda_mse: float,
-                     hardneg_topk: int | None, encode_batch_size: int) -> float:
+                     hardneg_topk: int | None, encode_batch_size: int,
+                     candidate_scope: str = "own") -> float:
+        """One stage-1 step: in-batch + explicit + mined-hard-negative
+        cross-entropy on quantised documents (straight-through, paper Eqs.
+        9-10) plus the (weighted) clustering loss.
+
+        Candidate layout, per row ``b`` (contiguous flat documents):
+        ``[pos_b, rand_b..., hard_b...]``. With ``candidate_scope="own"``
+        the candidates for query ``b`` are all in-batch positives (in-batch
+        negatives), its own random negatives and mined hard negatives; with
+        ``candidate_scope="batch"`` every document of the batch is a
+        candidate for every query (the official composition). In both
+        scopes, candidates that are positives of query ``b`` (false-negative
+        / duplicate mask, from the training qrels) are masked out, and, of
+        the row's own mined hard negatives, only the ``hardneg_topk`` most
+        similar stay active (the official ``dynamic_topk_hard_negative``).
+        """
         B = len(batch)
         queries = [it["query"] for it in batch]
+
         doc_texts: list[str] = []
         starts: list[int] = []
-        counts: list[int] = []
+        pos_docnos: list[str | None] = []
+        rand_docnos: list[list[str | None]] = []
+        hard_docnos: list[list[str]] = []
+        hard_cols: list[list[int]] = []
         for it in batch:
             starts.append(len(doc_texts))
-            counts.append(1 + len(it["negs"]))
             doc_texts.append(it["pos"])
-            doc_texts.extend(it["negs"])
-        Nmax = max(counts)
+            pos_docnos.append(it.get("pos_docno"))
+            nds = it.get("neg_docnos") or []
+            for neg in it["negs"]:
+                doc_texts.append(neg)
+            rdn = [nds[j] if j < len(nds) else None for j in range(len(it["negs"]))]
+            rand_docnos.append(rdn)
+            hdn = list(it.get("hardneg_docnos", []))
+            s, nrand = starts[-1], len(it["negs"])
+            hard_cols.append(list(range(s + 1 + nrand, s + 1 + nrand + len(hdn))))
+            for hn_text in it.get("hardneg_texts", []):
+                doc_texts.append(hn_text)
+            hard_docnos.append(hdn)
+        Ntot = len(doc_texts)
 
         # document assignments: ALL documents of the batch in a single
         # Sinkhorn batch (the official convention), so the per-subspace
@@ -366,16 +524,13 @@ class RepCONCTrainer:
         d_hat = self.pq.decode(codes)                                                             # [Ntot, d], grad via centroids
         d_st = straight_through(d, d_hat)                                                         # fwd: d_hat; bwd: d AND d_hat
 
-        idx = torch.full((B, Nmax), 0, dtype=torch.long, device=self.device)
-        valid = torch.zeros((B, Nmax), dtype=torch.bool, device=self.device)
-        for b in range(B):
-            s, n = starts[b], counts[b]
-            idx[b, :n] = torch.arange(s, s + n, device=self.device)
-            valid[b, :n] = True
-        sims = (d_st[idx] * q.unsqueeze(1)).sum(-1) / temperature                                # [B, Nmax]
-        sims = sims.masked_fill(~valid, -10000.0)
-        labels = torch.zeros(B, dtype=torch.long, device=self.device)  # each row's positive is first
-        loss_r = ranking_loss(sims, labels, hardneg_topk=hardneg_topk)
+        sims = (d_st @ q.T) / temperature                                                          # [Ntot, B]
+        mask = self._stage1_static_mask(batch, starts, pos_docnos, rand_docnos, hard_docnos,
+                                        self._qrels_by_qid, scope=candidate_scope)
+        mask = _hardneg_topk_mask(sims, mask, hard_cols, hardneg_topk)
+        logits = sims.T.masked_fill(~mask.T, -10000.0)                                            # [B, Ntot]
+        labels = torch.tensor(starts, dtype=torch.long, device=self.device)  # row b's positive
+        loss_r = F.cross_entropy(logits, labels)
         loss_m = clustering_loss(d_hat, d)
         loss = loss_r + lambda_mse * loss_m
 
@@ -383,6 +538,249 @@ class RepCONCTrainer:
         loss.backward()
         optimizer.step()
         return loss.item()
+
+    def _stage1_static_mask(self, batch: list[dict], starts: list[int],
+                            pos_docnos: list[str | None],
+                            rand_docnos: list[list[str | None]],
+                            hard_docnos: list[list[str]],
+                            qrels_by_qid: dict[str, set[str]] | None,
+                            scope: str = "own") -> torch.Tensor:
+        """Static candidate mask (doc x query), before the dynamic hard-neg
+        top-k. ``scope="own"``: active for query ``b`` are the in-batch
+        positives (in-batch negatives) plus row ``b``'s own explicit random
+        and mined hard negatives. ``scope="batch"`` (the official
+        composition): every document of the batch is a candidate for every
+        query, i.e. it additionally includes the other rows' explicit
+        random and mined hard negatives as in-batch negatives.
+
+        In both scopes, candidate documents that are positives of query
+        ``b`` (the training qrels ``qid -> positive docnos``) are masked out
+        (false-negative / duplicate mask); the row's own positive (the label)
+        is always kept."""
+        B = len(batch)
+        Ntot = sum(1 + len(it["negs"]) + len(it.get("hardneg_docnos", [])) for it in batch)
+        if scope == "batch":
+            mask = torch.ones((Ntot, B), dtype=torch.bool, device=self.device)
+        else:
+            mask = torch.zeros((Ntot, B), dtype=torch.bool, device=self.device)
+            starts_t = torch.tensor(starts, dtype=torch.long, device=self.device)
+            # in-batch positives are candidates for all queries
+            mask[starts_t, :] = True
+            for b, it in enumerate(batch):
+                s = starts[b]
+                n_extra = len(it["negs"]) + len(it.get("hardneg_docnos", []))
+                if n_extra:
+                    mask[s + 1: s + 1 + n_extra, b] = True
+        if qrels_by_qid:
+            # map every in-batch document position to its docno, so any
+            # candidate (in-batch, own or other row) that is a positive of
+            # query b is masked
+            docno_positions: dict[str, list[int]] = {}
+            for b, it in enumerate(batch):
+                s = starts[b]
+                if pos_docnos[b] is not None:
+                    docno_positions.setdefault(pos_docnos[b], []).append(s)
+                for j, dn in enumerate(rand_docnos[b]):
+                    if dn is not None:
+                        docno_positions.setdefault(dn, []).append(s + 1 + j)
+                off = s + 1 + len(it["negs"])
+                for j, dn in enumerate(hard_docnos[b]):
+                    docno_positions.setdefault(dn, []).append(off + j)
+            for b, it in enumerate(batch):
+                qset = qrels_by_qid.get(it.get("qid"))
+                if not qset:
+                    continue
+                for p in qset:
+                    for pos in docno_positions.get(p, ()):
+                        if pos != starts[b]:   # keep the row's own positive
+                            mask[pos, b] = False
+        return mask
+
+    # --------------------------------------------------- stage-1 hard negatives
+
+    def _setup_hardnegs(self, items: list[dict], corpus_texts: dict[str, str] | None,
+                        hardneg_pool: int, hardneg_per_query: int,
+                        hardneg_file: str | None, encode_batch_size: int) -> None:
+        """Attach mined hard negatives (``hardneg_docnos``/``hardneg_texts``,
+        aligned) to every stage-1 item.
+
+        Mining (the official ``run_extract_hardneg`` convention): top-
+        ``hardneg_pool`` retrieval per *unique* query from the warm-up PQ
+        index, minus the query's training positives, then a seeded uniform
+        sample of up to ``hardneg_per_query`` documents. Items without a
+        ``qid``/``pos_docno`` get empty lists (in-batch negatives still
+        apply). The pools are cached in ``hardneg_file`` (``.npz``) and
+        reused when present and consistent.
+        """
+        K = int(hardneg_per_query)
+        if K <= 0:
+            for it in items:
+                it["hardneg_docnos"] = []
+                it["hardneg_texts"] = []
+            logger.info("[RepCONC][stage1] hard-negative mining disabled (hardneg_per_query=0)")
+            return
+        if self._qrels_by_qid is None:
+            logger.warning("[RepCONC][stage1] items carry no docnos: hard-negative mining "
+                           "and false-negative masking disabled")
+            for it in items:
+                it["hardneg_docnos"] = []
+                it["hardneg_texts"] = []
+            return
+        if corpus_texts is None:
+            # without a docno->text map the mined documents cannot be encoded,
+            # so mining would be wasted: skip it (false-negative masking still
+            # applies, since it only needs the docnos)
+            logger.warning("[RepCONC][stage1] no corpus_texts: hard-negative mining "
+                           "skipped (in-batch negatives and masking still apply)")
+            for it in items:
+                it["hardneg_docnos"] = []
+                it["hardneg_texts"] = []
+            return
+
+        qids: list[str] = []
+        qid_row: dict[str, int] = {}
+        qtext: dict[str, str] = {}
+        for it in items:
+            qid = it.get("qid")
+            if qid is not None and qid not in qid_row:
+                qid_row[qid] = len(qids)
+                qids.append(qid)
+                qtext[qid] = it["query"]
+        if not qids:
+            logger.warning("[RepCONC][stage1] items carry no qids: hard-negative mining disabled")
+            for it in items:
+                it["hardneg_docnos"] = []
+                it["hardneg_texts"] = []
+            return
+
+        params = f"M{self.M}_nbits{self.nbits}_pool{hardneg_pool}_k{K}_seed{self.seed}"
+        mined = None
+        if hardneg_file is not None and os.path.isfile(hardneg_file):
+            try:
+                with np.load(hardneg_file, allow_pickle=False) as z:
+                    if z["params"].tobytes().decode() == params and z["qids"].tolist() == qids:
+                        mined = z["docnos"]
+                        logger.info(f"[RepCONC][stage1] loaded hard-negative pools for {len(qids)} "
+                                    f"queries from {hardneg_file}")
+            except Exception as e:  # corrupt/foreign cache: re-mine
+                logger.warning(f"[RepCONC][stage1] could not load hard-negative cache "
+                               f"{hardneg_file} ({e}); re-mining")
+        if mined is None:
+            mined = self._mine_hard_negatives(qids, qtext, hardneg_pool, K, encode_batch_size)
+            if hardneg_file is not None:
+                d = os.path.dirname(hardneg_file)
+                if d:
+                    os.makedirs(d, exist_ok=True)
+                np.savez(hardneg_file, params=params.encode(),
+                         qids=np.array(qids), docnos=np.ascontiguousarray(mined))
+                logger.info(f"[RepCONC][stage1] saved hard-negative pools to {hardneg_file}")
+
+        missing_texts = 0
+        for it in items:
+            qid = it.get("qid")
+            docnos: list[str] = []
+            texts: list[str] = []
+            if qid is not None and qid in qid_row:
+                for p in mined[qid_row[qid]]:
+                    if p < 0:
+                        break
+                    dn = self._docnos[int(p)]
+                    txt = corpus_texts.get(dn) if corpus_texts is not None else None
+                    if txt is None:
+                        missing_texts += 1
+                        continue
+                    docnos.append(dn)
+                    texts.append(txt)
+            it["hardneg_docnos"] = docnos
+            it["hardneg_texts"] = texts
+        if missing_texts:
+            logger.warning(f"[RepCONC][stage1] {missing_texts} mined hard negatives had no "
+                           "corpus text and were dropped")
+        n_hn = sum(len(it["hardneg_docnos"]) for it in items)
+        logger.info(f"[RepCONC][stage1] mined hard negatives: {n_hn} for {len(items)} items "
+                    f"({n_hn / len(items):.2f}/item; pool={hardneg_pool}, k={K})")
+
+    def _mine_hard_negatives(self, qids: list[str], qtext: dict[str, str],
+                             pool: int, K: int, encode_batch_size: int) -> np.ndarray:
+        """Top-``pool`` retrieval per query from the warm-up PQ index (current
+        codes + centroids), minus the query's training positives, then a
+        seeded uniform sample of up to ``K`` documents per query. Returns
+        ``[len(qids), K]`` int64 *index positions*, ``-1``-padded."""
+        ensure_faiss_omp_compat()
+        N = len(self._docnos)
+        index = faiss.IndexPQ(self.d, self.M, self.nbits, faiss.METRIC_INNER_PRODUCT)
+        index.is_trained = True
+        faiss.copy_array_to_vector(self.pq.centroids.detach().cpu().numpy().reshape(-1),
+                                   index.pq.centroids)
+        codes = np.ascontiguousarray(self._codes)
+        packed = codes.reshape(-1) if self.nbits == 8 else pack_pq_codes(codes, self.nbits)
+        faiss.copy_array_to_vector(packed, index.codes)
+        index.ntotal = N
+
+        self.model.set_train(False)
+        out = np.full((len(qids), K), -1, dtype=np.int64)
+        rng = np.random.default_rng(self.seed)
+        try:
+            with timer("Stage1 / hard-negative mining"):
+                for start in pt.tqdm(range(0, len(qids), encode_batch_size),
+                                     desc="[RepCONC] mining hard negatives", unit="chunk"):
+                    chunk = qids[start:start + encode_batch_size]
+                    # no grad here
+                    q = self.model.encode_queries([qtext[qid] for qid in chunk],
+                                                  batch_size=encode_batch_size)
+                    _, I = index.search(q.detach().cpu().numpy().astype(np.float32),
+                                        min(pool, N))
+                    for i, qid in enumerate(chunk):
+                        cand = I[i].astype(np.int64)
+                        cand = cand[cand >= 0]
+                        qrels_pos = [self._docno2pos[dn] for dn in self._qrels_by_qid.get(qid, ())
+                                     if dn in self._docno2pos]
+                        if qrels_pos:
+                            cand = cand[~np.isin(cand, sorted(set(qrels_pos)))]
+                        if cand.size > K:
+                            cand = rng.choice(cand, size=K, replace=False)
+                        out[start + i, :cand.size] = cand
+        finally:
+            self.model.set_train(True)
+        return out
+
+    # ------------------------------------------------- stage-1 validation corpus
+
+    def _prepare_validation_corpus(self, eval_queries: pd.DataFrame, eval_qrels: pd.DataFrame,
+            valid_topk: int, corpus_texts: dict[str, str], encode_batch_size: int =256 )-> None:
+        """Build the small stage-1 validation corpus: the union of the
+        top-``valid_topk`` warm-up retrievals for the validation queries (the
+        official ``4_gen_valid_set.sh`` convention). It is re-encoded with the
+        *current* encoder and re-assigned to the *current* centroids at every
+        validation (see :meth:`_validation_step`)."""
+        ensure_faiss_omp_compat()
+        N = len(self._docnos)
+        index = faiss.IndexPQ(self.d, self.M, self.nbits, faiss.METRIC_INNER_PRODUCT)
+        index.is_trained = True
+        faiss.copy_array_to_vector(self.pq.centroids.detach().cpu().numpy().reshape(-1),
+                                   index.pq.centroids)
+        codes = np.ascontiguousarray(self._codes)
+        packed = codes.reshape(-1) if self.nbits == 8 else pack_pq_codes(codes, self.nbits)
+        faiss.copy_array_to_vector(packed, index.codes)
+        index.ntotal = N
+
+        self.model.set_train(False)
+        try:
+            # no grad here
+            q = self.model.encode_queries(eval_queries["query"].astype(str).tolist(),
+                                          batch_size=encode_batch_size)
+            _, I = index.search(q.detach().cpu().numpy().astype(np.float32), min(valid_topk, N))
+        finally:
+            self.model.set_train(True)
+        positions = np.unique(I[I >= 0].astype(np.int64))
+        self._val_positions = positions
+        self._val_docnos = [self._docnos[int(p)] for p in positions]
+        self._val_texts = [corpus_texts.get(dn) for dn in self._val_docnos]
+        missing = sum(1 for t in self._val_texts if t is None)
+        logger.info(f"[RepCONC][val] small validation corpus: {len(positions)} docs "
+                    f"(top-{valid_topk} warm-up retrieval over {len(eval_queries)} queries"
+                    + (f"; {missing} without text (fall back to pre-training vectors)"
+                       if missing else "") + ")")
 
     # --------------------------------------------------------------- stage 2
 
@@ -396,7 +794,7 @@ class RepCONCTrainer:
         lr_query: float = 2e-6,
         lr_centroid: float = 2e-5,
         temperature: float = 1.0,
-        dynamic_negs: int = 10,
+        dynamic_negs: int = 200,
         eval_queries: pd.DataFrame | None = None,
         eval_qrels: pd.DataFrame | None = None,
         valid_every: int = 100,
@@ -426,8 +824,8 @@ class RepCONCTrainer:
                 2e-6 (official script; the paper reports marginal gains).
             lr_centroid: learning rate for the PQ centroids. Defaults to 2e-5.
             temperature: similarity temperature.
-            dynamic_negs: dynamic negatives per query. Defaults to 10 (the
-                official finetune script uses 200).
+            dynamic_negs: dynamic negatives per query. Defaults to 200 (the
+                official finetune script's value).
             eval_queries / eval_qrels / valid_every / patience / metric /
             checkpoint_dir / resume / encode_batch_size: as in
             :meth:`train_stage1`.
@@ -447,6 +845,14 @@ class RepCONCTrainer:
         dynamic_negs = max(0, min(dynamic_negs, N - 1))
         if dynamic_negs == 0:
             logger.warning("[RepCONC][stage2] dynamic_negs=0: no negatives, ranking loss is uninformative")
+
+        # Stage 2 fixes the document codes for the whole stage (and never
+        # re-encodes documents), so the stage-1 small re-encoded validation
+        # corpus does not apply: validate over the full corpus with the
+        # stage-fixed codes and the current centroids, as below.
+        self._val_positions = None
+        self._val_docnos = None
+        self._val_texts = None
 
         # fix the codes for this stage (argmin under the current centroids)
         with timer("Stage2 / recompute fixed codes"):
@@ -612,9 +1018,30 @@ class RepCONCTrainer:
         running_loss = 0.0
         current_time = time.time()
 
+        def _apply_validation(val_stats) -> None:
+            """Compare a validation against the current best and checkpoint
+            it when it is better (also used for the step-0 baseline, so a
+            model that only gets worse in training can still be selected)."""
+            nonlocal best_metric, valids_since_improve, best_step
+            current = float(val_stats[metric])
+            if current > best_metric:
+                logger.info(f"[RepCONC][{tag}] new best {metric}: {best_metric:.6f} -> {current:.6f} "
+                            f"(step {best_step} -> {self._step})")
+                best_metric = current
+                valids_since_improve = 0
+                best_step = self._step
+                _save_checkpoint(os.path.join(checkpoint_dir, "best.pt"), model=self.model,
+                                 optimizer=optimizer, step=self._step,
+                                 best_metric=best_metric, trainer_self=self)
+            else:
+                valids_since_improve += 1
+                logger.info(f"[RepCONC][{tag}] no improvement in {valids_since_improve} validations "
+                            f"({patience - valids_since_improve} until early stop)")
+
         if eval_queries is not None and eval_qrels is not None:
             val_stats = self._validation_step(eval_queries, eval_qrels)
             logger.info(f"[RepCONC][{tag}][val] at step {self._step} {str(val_stats)}")
+            _apply_validation(val_stats)
 
         for _ in range(n_steps):
             try:
@@ -638,20 +1065,7 @@ class RepCONCTrainer:
                 if eval_queries is not None and eval_qrels is not None:
                     val_stats = self._validation_step(eval_queries, eval_qrels)
                     logger.info(f"[RepCONC][{tag}][val] at step {self._step} {str(val_stats)}")
-                    current = float(val_stats[metric])
-                    if current > best_metric:
-                        logger.info(f"[RepCONC][{tag}] new best {metric}: {best_metric:.6f} -> {current:.6f} "
-                                    f"(step {best_step} -> {self._step})")
-                        best_metric = current
-                        valids_since_improve = 0
-                        best_step = self._step
-                        _save_checkpoint(os.path.join(checkpoint_dir, "best.pt"), model=self.model,
-                                         optimizer=optimizer, step=self._step,
-                                         best_metric=best_metric, trainer_self=self)
-                    else:
-                        valids_since_improve += 1
-                        logger.info(f"[RepCONC][{tag}] no improvement in {valids_since_improve} validations "
-                                    f"({patience - valids_since_improve} until early stop)")
+                    _apply_validation(val_stats)
                 else:
                     logger.info(f"[RepCONC][{tag}] periodic checkpoint at step {self._step} (no eval data)")
                     _save_checkpoint(os.path.join(checkpoint_dir, "last.pt"), model=self.model,
@@ -681,16 +1095,40 @@ class RepCONCTrainer:
 
     def _validation_step(self, eval_queries: pd.DataFrame, eval_qrels: pd.DataFrame,
                          topk: int = 1000):
-        """Validate with an ADC retriever over the current centroids and the
-        (stage-fixed) codes — the JPQ pattern of a temporary index that is
-        cheap to rebuild (here: an in-memory IndexPQ, no disk)."""
+        """Validate with an ADC retriever over the current centroids — the
+        JPQ pattern of a temporary in-memory IndexPQ, cheap to rebuild.
+
+        When a small validation corpus has been prepared (stage 1, see
+        :meth:`_prepare_validation_corpus`), its documents are re-encoded
+        with the *current* encoder and re-assigned to the *current*
+        centroids at every validation (the official convention; the
+        warm-up vectors/codes become stale as training progresses).
+        Otherwise — stage 2, where the codes are fixed by design, or no
+        ``corpus_texts`` were provided — the full corpus is validated with
+        the stage-fixed codes and the current centroids."""
         start_time = time.time()
         self.model.set_train(False)
         try:
             centroids = self.pq.centroids.detach().cpu().numpy()
             rotation = self.pq.rotation.detach().cpu().numpy()
+            if self._val_positions is not None:
+                with torch.no_grad():
+                    x = self._corpus_vecs[self._val_positions].copy()
+                    rows = [r for r, t in enumerate(self._val_texts) if t is not None]
+                    for i in range(0, len(rows), 256):
+                        sel = rows[i:i + 256]
+                        # no grad here
+                        emb = self.biencoder.encode_docs_torch(
+                            [self._val_texts[r] for r in sel], batch_size=len(sel))
+                        x[sel] = emb.detach().cpu().numpy().astype(np.float32)
+                x_rot = np.ascontiguousarray(x @ rotation, dtype=np.float32)
+                docnos = self._val_docnos
+                codes = _argmin_codes_np(x_rot, centroids)
+            else:
+                docnos = self._docnos
+                codes = self._codes
             retr = (self.biencoder.query_encoder() >> RepCONCRetrieverPQ(
-                self._docnos, self._codes, centroids, rotation=rotation,
+                docnos, codes, centroids, rotation=rotation,
                 topk=topk, name="RepCONC-val"))
             rtr = pt.Evaluate(retr(eval_queries), eval_qrels,
                               metrics=[RR@10, Recall@1000, nDCG@10])

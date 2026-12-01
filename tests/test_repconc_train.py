@@ -11,6 +11,7 @@ All trainers start from the same deterministic initial encoder weights, so a
 single FlexIndex (holding the *pre-training* document vectors) is valid for
 every fresh trainer.
 """
+import os
 import tempfile
 import unittest
 import zlib
@@ -27,6 +28,7 @@ from pyterrier_dr.biencoder import BiEncoder
 from pyterrier_dr.repconc import RepCONCTrainer, RepCONCIndex
 from pyterrier_dr.repconc.retriever import RepCONCRetriever
 from pyterrier_dr.repconc.data import normalize_stage1, get_dataloader
+from pyterrier_dr.repconc.train import _hardneg_topk_mask
 
 D, M, NBITS, VOCAB, NDOCS = 64, 8, 4, 4096, 320
 TOPIC = 2  # topic words shared between each query and its positive document
@@ -99,11 +101,21 @@ class _Corpus:
         return f"q{i} " + " ".join(cls.doc_words[i][:TOPIC])
 
     @classmethod
-    def triples(cls, n=NDOCS):
-        return [{"qid": f"q{i}", "query": cls.query_text(i),
-                 "doc_id_a": cls.doc_texts[i],
-                 "doc_id_b": [cls.doc_texts[(i + 1) % NDOCS], cls.doc_texts[(i + 2) % NDOCS]]}
-                for i in range(n)]
+    def triples(cls, n=NDOCS, with_docnos=False):
+        out = []
+        for i in range(n):
+            item = {"qid": f"q{i}", "query": cls.query_text(i),
+                    "doc_id_a": cls.doc_texts[i],
+                    "doc_id_b": [cls.doc_texts[(i + 1) % NDOCS], cls.doc_texts[(i + 2) % NDOCS]]}
+            if with_docnos:
+                item["pos_docno"] = f"doc{i}"
+                item["neg_docnos"] = [f"doc{(i + 1) % NDOCS}", f"doc{(i + 2) % NDOCS}"]
+            out.append(item)
+        return out
+
+    @classmethod
+    def corpus_texts(cls):
+        return {f"doc{i}": t for i, t in enumerate(cls.doc_texts)}
 
     @classmethod
     def pairs(cls, n=16):
@@ -152,6 +164,166 @@ class TestRepCONCTrainer(unittest.TestCase):
                 batch = next(it)
             losses.append(trainer._stage1_step(batch, opt, 1.0, 0.2, None, 32))
         self.assertLess(losses[-1], 0.5 * losses[0], f"loss did not decrease: {losses}")
+
+    # ------------------------------------------- hard negatives / validation
+
+    def test_stage1_hardneg_mining_cache_and_small_validation(self):
+        """Stage 1 with docnos: mined hard negatives (qrels excluded, cached
+        to disk), and validation over the small re-encoded candidate corpus."""
+        trainer = self._trainer()
+        ckpt_dir = f"{self.tmp}/ckpt_hn"
+        hn_file = f"{self.tmp}/hardnegs.npz"
+        eval_queries, eval_qrels = _Corpus.eval_frames()
+        trainer.train_stage1(_Corpus.triples(with_docnos=True),
+                             total_steps=6, batch_size=8,
+                             lr_encoder=5e-3, lr_centroid=1e-2, lambda_mse=0.2,
+                             hardneg_topk=4, hardneg_pool=8, hardneg_per_query=4,
+                             valid_topk=8, valid_every=3, patience=3,
+                             eval_queries=eval_queries, eval_qrels=eval_qrels,
+                             corpus_texts=_Corpus.corpus_texts(), hardneg_file=hn_file,
+                             checkpoint_dir=ckpt_dir)
+
+        # the small validation corpus: union of top-8 warm-up retrievals over
+        # the 8 eval queries (re-encoded + re-assigned at every validation)
+        self.assertIsNotNone(trainer._val_positions)
+        self.assertLessEqual(len(trainer._val_positions), 8 * 8)
+        # the step-0 (warm-up) baseline must have been compared against best
+        # and checkpointed, even though training made things worse
+        self.assertTrue(os.path.isfile(os.path.join(ckpt_dir, "best.pt")))
+
+        # the cache was written and is consistent
+        with np.load(hn_file, allow_pickle=False) as z:
+            self.assertEqual(z["qids"].tolist(), [f"q{i}" for i in range(NDOCS)])
+            docnos = z["docnos"]
+        self.assertEqual(docnos.shape, (NDOCS, 4))
+        # mined pools never contain the query's own positive
+        for i in range(NDOCS):
+            for p in docnos[i]:
+                if p >= 0:
+                    self.assertNotEqual(int(p), i)
+
+    def test_stage1_hardneg_cache_reuse(self):
+        """A second run with the same (consistent) cache file reuses it
+        without re-mining (a re-mine would overwrite the file)."""
+        hn_file = f"{self.tmp}/hardnegs_reuse.npz"
+        t1 = self._trainer()
+        t1.train_stage1(_Corpus.triples(with_docnos=True),
+                        total_steps=1, batch_size=8,
+                        lambda_mse=0.2, hardneg_per_query=4,
+                        corpus_texts=_Corpus.corpus_texts(), hardneg_file=hn_file)
+        with np.load(hn_file, allow_pickle=False) as z:
+            first = z["docnos"].copy()
+
+        t2 = self._trainer()
+
+        def _no_remine(*args, **kwargs):
+            raise AssertionError("hard negatives were re-mined instead of "
+                                 "loaded from the cache")
+        t2._mine_hard_negatives = _no_remine
+        t2.train_stage1(_Corpus.triples(with_docnos=True),
+                        total_steps=1, batch_size=8,
+                        lambda_mse=0.2, hardneg_per_query=4,
+                        corpus_texts=_Corpus.corpus_texts(), hardneg_file=hn_file)
+        with np.load(hn_file, allow_pickle=False) as z:
+            self.assertTrue(np.array_equal(first, z["docnos"]))
+
+    def test_stage1_false_negative_mask(self):
+        """A document that is a positive of the row's query (training qrels)
+        is masked as an in-batch / explicit / mined candidate."""
+        trainer = self._trainer()
+        batch = [
+            {"query": "q0", "pos": "t0", "negs": ["t3"], "hardneg_texts": [],
+             "hardneg_docnos": ["doc10"], "pos_docno": "doc0",
+             "neg_docnos": ["doc3"], "qid": "q0"},
+            {"query": "q0", "pos": "t5", "negs": ["t4"], "hardneg_texts": [],
+             "hardneg_docnos": ["doc5"], "pos_docno": "doc5",
+             "neg_docnos": ["doc4"], "qid": "q0"},
+        ]
+        # layout, per row b: [pos_b, rand_b..., hard_b...]:
+        # row 0: idx0=doc0(pos), idx1=doc3(rand), idx2=doc10(hard)
+        # row 1: idx3=doc5(pos), idx4=doc4(rand), idx5=doc5(hard, is a qrel!)
+        starts = [0, 3]
+        pos_docnos = ["doc0", "doc5"]
+        rand_docnos = [["doc3"], ["doc4"]]
+        hard_docnos = [["doc10"], ["doc5"]]
+        qrels = {"q0": {"doc0", "doc5"}}
+        mask = trainer._stage1_static_mask(batch, starts, pos_docnos, rand_docnos,
+                                           hard_docnos, qrels)
+        expected = np.array([
+            [True, False],   # doc0: pos for row 0; in-batch FN for row 1 (qrel)
+            [True, False],   # doc3: row 0's random neg (own row only)
+            [True, False],   # doc10: row 0's hard neg (not a qrel)
+            [False, True],   # doc5: in-batch FN for row 0 (qrel); pos for row 1
+            [False, True],   # doc4: row 1's random neg (own row only)
+            [False, False],  # doc5: row 1's mined hard neg IS a qrel -> masked
+        ])
+        np.testing.assert_array_equal(mask.cpu().numpy(), expected)
+
+    def test_stage1_batch_scope_mask(self):
+        """candidate_scope='batch' (the official composition): every document
+        of the batch is a candidate for every query, except documents that
+        are positives of the query (FN masking still applies)."""
+        trainer = self._trainer()
+        batch = [
+            {"query": "q0", "pos": "t0", "negs": ["t3"], "hardneg_texts": [],
+             "hardneg_docnos": ["doc10"], "pos_docno": "doc0",
+             "neg_docnos": ["doc3"], "qid": "q0"},
+            {"query": "q1", "pos": "t1", "negs": ["t4"], "hardneg_texts": [],
+             "hardneg_docnos": ["doc5"], "pos_docno": "doc1",
+             "neg_docnos": ["doc4"], "qid": "q1"},
+        ]
+        starts = [0, 3]
+        pos_docnos = ["doc0", "doc1"]
+        rand_docnos = [["doc3"], ["doc4"]]
+        hard_docnos = [["doc10"], ["doc5"]]
+        # doc5 is a positive of q1 (and of no other query in the batch)
+        qrels = {"q0": {"doc0"}, "q1": {"doc1", "doc5"}}
+        mask = trainer._stage1_static_mask(batch, starts, pos_docnos, rand_docnos,
+                                           hard_docnos, qrels, scope="batch")
+        expected = np.array([
+            [True, True],   # doc0: row 0's pos
+            [True, True],   # doc3: row 0's random neg, candidate for both
+            [True, True],   # doc10: row 0's hard neg, candidate for both
+            [True, True],   # doc1: row 1's pos
+            [True, True],   # doc4: row 1's random neg, candidate for both
+            [True, False],  # doc5: row 1's hard neg IS a qrel of q1 -> masked
+        ])
+        np.testing.assert_array_equal(mask.cpu().numpy(), expected)
+
+    def test_stage1_batch_scope_training(self):
+        """candidate_scope='batch' trains (finite loss), and unknown scopes
+        are rejected before any step runs."""
+        trainer = self._trainer()
+        triples = _Corpus.triples(with_docnos=True)
+        trainer.train_stage1(triples, total_steps=2, batch_size=8,
+                             lambda_mse=0.2, candidate_scope="batch")
+        with self.assertRaises(ValueError):
+            trainer.train_stage1(triples, total_steps=1, batch_size=8,
+                                 lambda_mse=0.2, candidate_scope="bogus")
+
+    def test_hardneg_topk_mask(self):
+        """Only the top-k most similar mined hard negatives stay active."""
+        Ntot, B, K = 5, 2, 3
+        # docs 0..1 are in-batch (row b's pos is doc b); docs 2..4 are hard negs
+        sims = torch.tensor([[1.0, 0.5],      # doc0
+                             [0.1, 0.2],      # doc1
+                             [0.9, 0.8],      # hard0
+                             [0.7, 0.1],      # hard1
+                             [0.3, 0.6]])     # hard2
+        mask = torch.ones((Ntot, B), dtype=torch.bool)
+        hard_cols = [[2, 3, 4], [2, 3, 4]]
+        out = _hardneg_topk_mask(sims, mask, hard_cols, k=2)
+        expected = torch.tensor([
+            [True, True],
+            [True, True],
+            [True, True],   # hard0: top-2 for both rows
+            [True, False],  # hard1: 2nd for row 0, not for row 1
+            [False, True],  # hard2: not for row 0, 2nd for row 1
+        ])
+        np.testing.assert_array_equal(out.cpu().numpy(), expected.numpy())
+        # k=None / k=0 is a no-op (same tensor, no clone)
+        self.assertIs(_hardneg_topk_mask(sims, mask, hard_cols, None), mask)
+        self.assertIs(_hardneg_topk_mask(sims, mask, hard_cols, 0), mask)
 
     def test_fit_stage1_stage2_index_retrieval(self):
         """Full two-stage flow: train, build an index (re-encoding the corpus
