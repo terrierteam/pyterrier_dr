@@ -44,6 +44,27 @@ to save the :class:`~pyterrier_dr.jpq.JPQIndex`. See example below:
     jpq_index = trainer.jpq_index(save_path)
     trainer.query_encoder.model.save_pretrained(save_path)
 
+PQ-only indexing
+-----------------------------------------------------
+
+To quantize an existing :class:`~pyterrier_dr.FlexIndex` without training a
+query encoder, build a PQ index at a new path:
+
+.. code-block:: python
+
+    from pyterrier_dr import FlexIndex
+    from pyterrier_dr.jpq import JPQIndex
+
+    index = FlexIndex("path/to/e5_index")
+    pq_index = JPQIndex.build_pq_index(
+        index, "e5_pq", M=96, nbits=8, OPQ=True, pq_sample_size=10000
+    )
+
+Set ``OPQ=False`` to disable the rotation. By default all document vectors are
+used to train the quantizer; a sample size limits training but all documents
+are encoded. The sample must contain at least ``2**nbits`` vectors, and OPQ
+requires at least 256 vectors. The original query encoder can be used for retrieval.
+
 
 
 Retrieval
@@ -93,4 +114,4 @@ API Reference
     :members: fit, jpq_index
 
 .. autoclass:: pyterrier_dr.jpq.JPQIndex
-    :members: docnos, codes, dvecs, opq, vec_loader, retriever_pq, retriever_flat, retriever_prune, build_zero_shot_index
+    :members: docnos, codes, dvecs, opq, vec_loader, retriever_pq, retriever_flat, retriever_prune, build_pq_index, build_zero_shot_index
