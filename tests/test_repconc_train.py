@@ -195,7 +195,8 @@ class TestRepCONCTrainer(unittest.TestCase):
         with np.load(hn_file, allow_pickle=False) as z:
             self.assertEqual(z["qids"].tolist(), [f"q{i}" for i in range(NDOCS)])
             docnos = z["docnos"]
-        self.assertEqual(docnos.shape, (NDOCS, 4))
+        # the cache stores the full mined pool (pool=8 here), not the K sample
+        self.assertEqual(docnos.shape, (NDOCS, 8))
         # mined pools never contain the query's own positive
         for i in range(NDOCS):
             for p in docnos[i]:
@@ -300,6 +301,105 @@ class TestRepCONCTrainer(unittest.TestCase):
         with self.assertRaises(ValueError):
             trainer.train_stage1(triples, total_steps=1, batch_size=8,
                                  lambda_mse=0.2, candidate_scope="bogus")
+
+    def test_stage1_official_scope_mask_and_topk(self):
+        """candidate_scope='official' (the official objective): the candidate
+        population is every document of the batch; false-negative and
+        duplicate documents are masked; the dynamic top-k keeps, per query,
+        the positive plus the hardest candidates of the *whole* population
+        (other rows' negatives can be selected)."""
+        trainer = self._trainer()
+        batch = [
+            {"query": "q0", "pos": "t0", "negs": ["t3"], "hardneg_texts": ["t4", "t7"],
+             "hardneg_docnos": ["doc4", "doc7"], "pos_docno": "doc0",
+             "neg_docnos": ["doc3"], "qid": "q0"},
+            {"query": "q1", "pos": "t5", "negs": ["t6"], "hardneg_texts": ["t7", "t8"],
+             "hardneg_docnos": ["doc7", "doc8"], "pos_docno": "doc5",
+             "neg_docnos": ["doc6"], "qid": "q1"},
+        ]
+        # layout, per row b: [pos_b, rand_b..., hard_b...]:
+        # idx0=doc0(pos0) idx1=doc3 idx2=doc4 idx3=doc7
+        # idx4=doc5(pos1) idx5=doc6 idx6=doc7(dup) idx7=doc8
+        starts = [0, 4]
+        pos_docnos = ["doc0", "doc5"]
+        rand_docnos = [["doc3"], ["doc6"]]
+        hard_docnos = [["doc4", "doc7"], ["doc7", "doc8"]]
+        hard_cols = [[2, 3], [6, 7]]
+        docnos_flat = ["doc0", "doc3", "doc4", "doc7", "doc5", "doc6", "doc7", "doc8"]
+        # doc5 is a positive of q0 (multi-positive qrels): it is row 1's own
+        # positive but a false negative for query 0
+        trainer._qrels_by_qid = {"q0": {"doc0", "doc5"}, "q1": {"doc5"}}
+        sims = torch.tensor([
+            [1.0, 0.1],   # doc0  (pos0)
+            [0.5, 0.9],   # doc3
+            [0.4, 0.2],   # doc4
+            [0.3, 0.8],   # doc7
+            [0.9, 1.0],   # doc5  (pos1; FN for q0)
+            [0.7, 0.0],   # doc6
+            [0.6, 0.95],  # doc7  (duplicate occurrence -> masked)
+            [0.2, 0.5],   # doc8
+        ])
+        mask = trainer._stage1_candidate_mask(batch, starts, pos_docnos, rand_docnos,
+                                              hard_docnos, hard_cols, docnos_flat, sims,
+                                              "official", hardneg_topk=2)
+        self.assertEqual(tuple(mask.shape), (8, 2))
+        expected = np.array([
+            [True, False],  # doc0: pos0; q1's top-2 are doc3/doc7, not doc0 (0.1)
+            [True, True],   # doc3: hardest for q1 (0.9); 2nd-hardest for q0 (0.5)
+            [False, False], # doc4
+            [False, True],  # doc7: 2nd-hardest for q1 (0.8)
+            [False, True],  # doc5: pos1 (kept); FN for q0 (masked)
+            [True, False],  # doc6: hardest for q0 (0.7)
+            [False, False], # doc7 duplicate: masked for both queries
+            [False, False], # doc8
+        ])
+        np.testing.assert_array_equal(mask.cpu().numpy(), expected)
+
+    def test_stage1_gradcache_matches_single_graph(self):
+        """GradCache mode must produce the same parameter gradients as the
+        single-graph step (lambda=0, deterministic encoder): the loss, the
+        straight-through policy and the centroid path are identical."""
+        triples = _Corpus.triples(with_docnos=True)
+        t_sg = self._trainer()
+        t_sg.train_stage1(triples, total_steps=1, batch_size=8,
+                          lambda_mse=0.0, candidate_scope="official",
+                          hardneg_topk=2, hardneg_pool=8, hardneg_per_query=4,
+                          corpus_texts=_Corpus.corpus_texts())
+        t_gc = self._trainer()
+        t_gc.train_stage1(triples, total_steps=1, batch_size=8,
+                          lambda_mse=0.0, candidate_scope="official",
+                          hardneg_topk=2, hardneg_pool=8, hardneg_per_query=4,
+                          use_gradcache=True, cache_chunk_size=3,
+                          corpus_texts=_Corpus.corpus_texts())
+        p1 = dict(t_sg.model.named_parameters())
+        p2 = dict(t_gc.model.named_parameters())
+        self.assertEqual(set(p1), set(p2))
+        n = 0
+        for name, param in p1.items():
+            if param.grad is None:
+                self.assertIsNone(p2[name].grad)
+                continue
+            n += 1
+            torch.testing.assert_close(p2[name].grad, param.grad, rtol=1e-4, atol=1e-5)
+        self.assertGreater(n, 0)
+
+    def test_stage1_official_end_to_end(self):
+        """candidate_scope='official' runs end-to-end (both step modes), and
+        bad gradcache parameters are rejected."""
+        triples = _Corpus.triples(with_docnos=True)
+        common = dict(total_steps=3, batch_size=8, lambda_mse=0.2,
+                      candidate_scope="official", hardneg_topk=2,
+                      hardneg_pool=8, hardneg_per_query=4,
+                      corpus_texts=_Corpus.corpus_texts())
+        t = self._trainer()
+        t.train_stage1(triples, use_gradcache=False, **common)
+        self.assertEqual(t._step, 3)
+        t2 = self._trainer()
+        t2.train_stage1(triples, use_gradcache=True, cache_chunk_size=2, **common)
+        self.assertEqual(t2._step, 3)
+        with self.assertRaises(ValueError):
+            self._trainer().train_stage1(triples, use_gradcache=True,
+                                         cache_chunk_size=0, **common)
 
     def test_hardneg_topk_mask(self):
         """Only the top-k most similar mined hard negatives stay active."""

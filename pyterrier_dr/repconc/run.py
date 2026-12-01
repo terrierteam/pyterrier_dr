@@ -126,6 +126,8 @@ class TrainingConfig:
     metric: str
     pairs_cap: int | None
     candidate_scope: str
+    use_gradcache: bool
+    cache_chunk_size: int
     # stage 2
     stage2: bool
     stage2_epochs: int
@@ -197,11 +199,24 @@ def add_training_args(parser: argparse.ArgumentParser):
                    help="mining retrieval depth per query from the warm-up index (official: 200)")
     p.add_argument("--hardneg-per-query", type=int, default=11,
                    help="hard negatives sampled per query (official: 11; 0 disables mining)")
-    p.add_argument("--candidate-scope", choices=["own", "batch"], default="own",
+    p.add_argument("--candidate-scope", choices=["own", "batch", "official"], default="own",
                    help="which batch documents are candidates in each query's stage-1 ranking "
                         "loss: 'own' = in-batch positives + the row's own explicit and mined "
-                        "hard negatives; 'batch' = every document of the batch for every query "
-                        "(the official composition, incl. the other rows' hard negatives)")
+                        "hard negatives; 'batch' = every document of the batch for every query, "
+                        "no dynamic reduction (ablation); 'official' = the official objective: "
+                        "every batch document is in the candidate population, false-negative and "
+                        "duplicate documents are masked, and only the --hardneg-topk hardest "
+                        "candidates of the WHOLE population stay active per query")
+    p.add_argument("--gradcache", action="store_true", default=False,
+                   help="run stage 1 in GradCache mode (the official memory scheme): the "
+                        "ranking batch is decoupled from the encoder forward batch "
+                        "(--cache-chunk-size), so large batches fit in GPU memory. The "
+                        "clustering loss becomes the official's per-chunk mean (effective MSE "
+                        "weight = --lambda-mse * Ndocs / --cache-chunk-size)")
+    p.add_argument("--cache-chunk-size", type=int, default=64,
+                   help="queries (and documents) per encoder chunk in GradCache mode "
+                        "(the official cache_chunk_size; its script uses 64). Ignored without "
+                        "--gradcache")
     p.add_argument("--valid-topk", type=int, default=100,
                    help="warm-up retrieval depth per validation query when building the "
                         "small stage-1 validation corpus (official 4_gen_valid_set.sh: 100)")
@@ -280,6 +295,8 @@ def parse_args():
         patience=args.patience,
         metric=args.metric,
         candidate_scope=args.candidate_scope,
+        use_gradcache=args.gradcache,
+        cache_chunk_size=args.cache_chunk_size,
         stage2=args.stage2,
         stage2_epochs=args.stage2_epochs,
         stage2_steps=args.stage2_steps,
@@ -415,6 +432,8 @@ if __name__ == "__main__":
         hardneg_pool=train.hardneg_pool,
         hardneg_per_query=train.hardneg_per_query,
         candidate_scope=train.candidate_scope,
+        use_gradcache=train.use_gradcache,
+        cache_chunk_size=train.cache_chunk_size,
         valid_topk=train.valid_topk,
         valid_every=train.valid_every,
         patience=train.patience,

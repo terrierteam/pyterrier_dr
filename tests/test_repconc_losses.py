@@ -71,14 +71,49 @@ class TestRankingLoss(unittest.TestCase):
         sims = torch.randn(B, N)
         labels = torch.tensor([2, 4])
         k = 2
-        # hand-compute the official masking:
+        # hand-compute the official masking (the positive stays active at its
+        # label column, plus the top-k hardest non-positive candidates)
         mask = torch.ones(B, N)
         neg = sims.detach().clone()
         neg.scatter_(1, labels.unsqueeze(1), -10000.0)
         mask.scatter_(1, neg.topk(k).indices, 0.0)
-        mask.scatter_(1, torch.arange(B).unsqueeze(1), 0.0)
+        mask.scatter_(1, labels.unsqueeze(1), 0.0)
         expected = F.cross_entropy(sims - 10000.0 * mask, labels)
         torch.testing.assert_close(ranking_loss(sims, labels, hardneg_topk=k), expected)
+
+    def test_ranking_loss_nonarange_labels(self):
+        # the positive must be kept active at column labels[b] — NOT column b
+        # (the stage-1 candidate layout places each row's positive at an
+        # arbitrary column, e.g. the row's start offset)
+        torch.manual_seed(3)
+        B, N = 3, 7
+        sims = torch.randn(B, N)
+        labels = torch.tensor([0, 3, 6])
+        k = 2
+        mask = torch.ones(B, N)
+        neg = sims.detach().clone()
+        neg.scatter_(1, labels.unsqueeze(1), -10000.0)
+        mask.scatter_(1, neg.topk(k).indices, 0.0)
+        mask.scatter_(1, labels.unsqueeze(1), 0.0)
+        expected = F.cross_entropy(sims - 10000.0 * mask, labels)
+        got = ranking_loss(sims, labels, hardneg_topk=k)
+        torch.testing.assert_close(got, expected)
+        # the positive at a non-topk column must NOT have been masked out:
+        # with the buggy arange(B) unmask the loss would differ
+        buggy_mask = torch.ones(B, N)
+        buggy_mask.scatter_(1, neg.topk(k).indices, 0.0)
+        buggy_mask.scatter_(1, torch.arange(B).unsqueeze(1), 0.0)
+        buggy = F.cross_entropy(sims - 10000.0 * buggy_mask, labels)
+        self.assertNotAlmostEqual(got.item(), buggy.item())
+
+    def test_ranking_loss_labels_bounds(self):
+        sims = torch.randn(2, 5)
+        for bad in (torch.tensor([0, 5]), torch.tensor([-1, 0])):
+            with self.assertRaises(ValueError):
+                ranking_loss(sims, bad)
+        # out of range even under top-k masking
+        with self.assertRaises(ValueError):
+            ranking_loss(sims, torch.tensor([0, 5]), hardneg_topk=2)
 
     def test_hardneg_topk_ignores_mask_for_grad(self):
         # the mask is computed on detached sims: grad w.r.t. sims must equal

@@ -101,14 +101,17 @@ def ranking_loss(similarities: torch.Tensor, labels: torch.Tensor,
         The cross-entropy loss.
     """
     B, N = similarities.shape
+    if labels.numel() and (labels.min() < 0 or labels.max() >= N):
+        raise ValueError(f"labels out of range [0, {N}): {labels.tolist()}")
     if hardneg_topk is not None and hardneg_topk > 0:
         k = min(hardneg_topk, N - 1)
         mask = torch.ones_like(similarities)
         neg_similarities = similarities.detach().clone()
         neg_similarities.scatter_(1, labels.unsqueeze(1), -10000.0)
         mask.scatter_(1, neg_similarities.topk(k).indices, 0.0)
-        # the positive is always active
-        mask.scatter_(1, torch.arange(B, device=similarities.device).unsqueeze(1), 0.0)
+        # the positive is always active (at column labels[b], NOT column b —
+        # the columns are arbitrary candidate positions, not row indices)
+        mask.scatter_(1, labels.unsqueeze(1), 0.0)
         similarities = similarities - 10000.0 * mask
     return F.cross_entropy(similarities, labels)
 

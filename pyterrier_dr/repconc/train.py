@@ -6,16 +6,28 @@ with constrained (Sinkhorn) clustering:
 * **Stage 1** (:meth:`RepCONCTrainer.train_stage1`) jointly optimises the
   (bi)encoder and the PQ centroids on *text triples*, minimising the
   ranking loss on quantised documents plus the (weighted) clustering loss
-  (paper Eqs. 8-10), with Sinkhorn-constrained assignments. Candidates per
-  query (all quantised in a *single* Sinkhorn batch, official behaviour):
-  its positive, the *other* positives of the batch (in-batch negatives),
-  its explicit random negatives, and mined hard negatives (top-``pool``
-  retrieval per query from the warm-up PQ index, sampled down to
-  ``hardneg_per_query``; the official ``run_extract_hardneg`` convention).
-  In-batch/explicit/mined documents that are positives of the query
-  (training qrels) are masked out (false-negative / duplicate masking), and
-  only the ``hardneg_topk`` most-similar mined hard negatives stay active
-  (the official ``dynamic_topk_hard_negative``).
+  (paper Eqs. 8-10), with Sinkhorn-constrained assignments. All batch
+  documents are quantised in a *single* Sinkhorn batch (official
+  behaviour). With ``candidate_scope="official"`` the objective matches
+  the official ``compute_contrastive_loss``: the candidate *population* is
+  every document of the batch (in-batch positives, explicit negatives and
+  mined hard negatives of *all* rows); documents that are positives of the
+  query (training qrels) or duplicates of another candidate are masked
+  out; and the dynamic top-k keeps, per query, its positive plus the
+  ``hardneg_topk`` hardest candidates of the *entire* population (the
+  official ``dynamic_topk_hard_negative`` — in-batch positives of other
+  rows are fair game as negatives). Hard negatives are the top-``pool``
+  warm-up retrieval per query (the official ``run_extract_hardneg``
+  convention), sampled down to ``hardneg_per_query`` per training row.
+  ``candidate_scope`` also offers the pre-official behaviours for
+  ablations: ``"own"`` (default: in-batch positives + the row's own
+  negatives, top-k over the row's own block) and ``"batch"`` (the official
+  population with no dynamic reduction).
+  With ``use_gradcache=True`` the step runs in the official's GradCache
+  mode: the ranking batch is decoupled from the encoder forward batch
+  (``cache_chunk_size``), so batches far beyond what a single autograd
+  graph fits can be trained; the clustering loss then uses the official's
+  per-chunk mean.
 * **Stage 2** (:meth:`RepCONCTrainer.train_stage2`) fine-tunes with *fixed*
   document codes (argmin under the stage-1 centroids) and dynamic negatives
   retrieved from the current PQ index (the paper's optional second stage,
@@ -181,6 +193,36 @@ def _hardneg_topk_mask(sims: torch.Tensor, mask: torch.Tensor,
     return mask if out is None else out
 
 
+def _stage1_dynamic_topk_mask(sims: torch.Tensor, mask: torch.Tensor,
+                              labels: torch.Tensor, k: int | None) -> torch.Tensor:
+    """Keep, for each query, only its positive and the top-``k`` hardest
+    *active* non-positive candidates — the official
+    ``dynamic_topk_hard_negative`` mechanism applied to the **entire
+    cross-batch candidate population** (not just the row's own block): the
+    selected negatives are the hardest among all of the batch's in-batch
+    positives, explicit negatives and mined hard negatives.
+
+    ``sims`` is ``[Ntot, B]`` (doc x query), ``mask`` the static candidate
+    mask (already false-negative/duplicate masked) of the same shape, and
+    ``labels[b]`` row ``b``'s positive column. The top-k selection is made
+    on the *detached* similarities (as in the official code); already
+    inactive candidates stay inactive.
+    """
+    if k is None or k <= 0:
+        return mask
+    B = sims.shape[1]
+    Ntot = sims.shape[0]
+    if min(k, Ntot - 1) < 1:
+        return mask  # no non-positive candidates to reduce
+    neg_sims = sims.detach().clone()
+    neg_sims.masked_fill_(~mask, -10000.0)
+    neg_sims[torch.arange(B, device=sims.device), labels] = -10000.0
+    keep = torch.zeros_like(mask)
+    keep.scatter_(0, neg_sims.topk(min(k, Ntot - 1), dim=0).indices, True)
+    keep[torch.arange(B, device=sims.device), labels] = True
+    return mask & keep
+
+
 class RepCONCTrainer:
     """Trainer for RepCONC (Zhan et al., WSDM'22).
 
@@ -327,6 +369,8 @@ class RepCONCTrainer:
         valid_topk: int = 100,
         hardneg_file: str | None = None,
         candidate_scope: str = "own",
+        use_gradcache: bool = False,
+        cache_chunk_size: int = 64,
     ) -> float:
         """Stage-1 training: encoder + centroids, ranking + clustering loss.
 
@@ -392,10 +436,22 @@ class RepCONCTrainer:
                 each query's ranking loss. ``"own"`` (default): the in-batch
                 positives, the row's own explicit negatives and its mined
                 hard negatives. ``"batch"``: *every* document of the batch is
-                a candidate for every query — the official composition, which
-                also includes the other rows' hard negatives as extra
-                in-batch negatives. False-negative / duplicate masking
-                applies to both scopes.
+                a candidate for every query, with no dynamic reduction
+                (ablation). ``"official"``: the official objective — the
+                candidate *population* is every document of the batch,
+                false-negative and duplicate documents are masked, and the
+                dynamic top-k keeps only the ``hardneg_topk`` hardest
+                candidates of the *whole* population per query (in-batch
+                positives of other rows can be selected as negatives).
+            use_gradcache: if True, run the step in GradCache mode (the
+                official's memory scheme): the ranking batch is decoupled
+                from the encoder forward batch, so much larger batches fit
+                (see :meth:`_stage1_step_gradcache`). The clustering loss is
+                then the official's *per-chunk* mean, so the effective MSE
+                weight is ``lambda_mse * Ntot / cache_chunk_size``.
+            cache_chunk_size: queries (and documents) per encoder chunk in
+                GradCache mode (the official ``cache_chunk_size``; its
+                script uses 64). Ignored unless ``use_gradcache``.
 
         Returns:
             The best validation metric achieved (``-inf`` if no eval data).
@@ -404,8 +460,11 @@ class RepCONCTrainer:
             self._warmup()
         if lambda_mse is None:
             lambda_mse = paper_lambda(self.M)
-        if candidate_scope not in ("own", "batch"):
-            raise ValueError(f"candidate_scope must be 'own' or 'batch', got {candidate_scope!r}")
+        if candidate_scope not in ("own", "batch", "official"):
+            raise ValueError(f"candidate_scope must be 'own', 'batch' or 'official', "
+                             f"got {candidate_scope!r}")
+        if use_gradcache and cache_chunk_size < 1:
+            raise ValueError(f"cache_chunk_size must be >= 1, got {cache_chunk_size}")
         items = normalize_stage1(triples)
         if not items:
             raise ValueError("stage 1 training data is empty")
@@ -452,15 +511,22 @@ class RepCONCTrainer:
         n_hn = sum(len(it.get("hardneg_docnos", [])) for it in items)
         logger.info(f"[RepCONC][stage1] {len(items)} triples, batch={batch_size}, steps={n_steps}, "
                     f"lambda_mse={lambda_mse}, hardneg_topk={hardneg_topk}, "
-                    f"candidate_scope={candidate_scope}, hardnegs={n_hn} "
-                    f"({n_hn / len(items):.2f}/item)")
+                    f"candidate_scope={candidate_scope}, "
+                    f"{'gradcache chunk=' + str(cache_chunk_size) if use_gradcache else 'single-graph'}, "
+                    f"hardnegs={n_hn} ({n_hn / len(items):.2f}/item)")
 
+        if use_gradcache:
+            _step_fn = (lambda batch: self._stage1_step_gradcache(
+                batch, optimizer, temperature, lambda_mse, hardneg_topk,
+                candidate_scope, cache_chunk_size))
+        else:
+            _step_fn = (lambda batch: self._stage1_step(batch, optimizer, temperature, lambda_mse,
+                                                        hardneg_topk, encode_batch_size,
+                                                        candidate_scope))
         try:
             best_metric = self._train_loop(
                 n_steps, loader, optimizer,
-                lambda batch: self._stage1_step(batch, optimizer, temperature, lambda_mse,
-                                                hardneg_topk, encode_batch_size,
-                                                candidate_scope),
+                _step_fn,
                 tag="stage1", eval_queries=eval_queries, eval_qrels=eval_qrels,
                 valid_every=valid_every, patience=patience, metric=metric,
                 checkpoint_dir=checkpoint_dir, best_metric=best_metric,
@@ -478,15 +544,14 @@ class RepCONCTrainer:
         9-10) plus the (weighted) clustering loss.
 
         Candidate layout, per row ``b`` (contiguous flat documents):
-        ``[pos_b, rand_b..., hard_b...]``. With ``candidate_scope="own"``
-        the candidates for query ``b`` are all in-batch positives (in-batch
-        negatives), its own random negatives and mined hard negatives; with
-        ``candidate_scope="batch"`` every document of the batch is a
-        candidate for every query (the official composition). In both
-        scopes, candidates that are positives of query ``b`` (false-negative
-        / duplicate mask, from the training qrels) are masked out, and, of
-        the row's own mined hard negatives, only the ``hardneg_topk`` most
-        similar stay active (the official ``dynamic_topk_hard_negative``).
+        ``[pos_b, rand_b..., hard_b...]``. The final candidate mask is
+        :meth:`_stage1_candidate_mask`, which depends on ``candidate_scope``:
+        ``"own"`` — in-batch positives plus the row's own negatives, with the
+        top-k reduction over the row's own mined-hard block; ``"batch"`` —
+        every document of the batch is a candidate (no dynamic reduction);
+        ``"official"`` — the official objective (full population,
+        false-negative + duplicate masking, full-population dynamic top-k).
+        In all scopes, the row's own positive is always kept active.
         """
         B = len(batch)
         queries = [it["query"] for it in batch]
@@ -513,6 +578,13 @@ class RepCONCTrainer:
                 doc_texts.append(hn_text)
             hard_docnos.append(hdn)
         Ntot = len(doc_texts)
+        # flat docno per candidate document, in layout order (for the
+        # duplicate mask): [pos_b, rand_b..., hard_b...] per row
+        docnos_flat: list[str | None] = []
+        for b in range(B):
+            docnos_flat.append(pos_docnos[b])
+            docnos_flat.extend(rand_docnos[b])
+            docnos_flat.extend(hard_docnos[b])
 
         # document assignments: ALL documents of the batch in a single
         # Sinkhorn batch (the official convention), so the per-subspace
@@ -525,11 +597,15 @@ class RepCONCTrainer:
         d_st = straight_through(d, d_hat)                                                         # fwd: d_hat; bwd: d AND d_hat
 
         sims = (d_st @ q.T) / temperature                                                          # [Ntot, B]
-        mask = self._stage1_static_mask(batch, starts, pos_docnos, rand_docnos, hard_docnos,
-                                        self._qrels_by_qid, scope=candidate_scope)
-        mask = _hardneg_topk_mask(sims, mask, hard_cols, hardneg_topk)
-        logits = sims.T.masked_fill(~mask.T, -10000.0)                                            # [B, Ntot]
         labels = torch.tensor(starts, dtype=torch.long, device=self.device)  # row b's positive
+        self._check_stage1_layout(doc_texts, batch, starts, Ntot)
+        mask = self._stage1_candidate_mask(batch, starts, pos_docnos, rand_docnos, hard_docnos,
+                                           hard_cols, docnos_flat, sims,
+                                           candidate_scope, hardneg_topk)
+        if not bool(mask[torch.arange(B, device=self.device), labels].all()):
+            raise RuntimeError("stage-1 candidate mask deactivates a row's own positive; "
+                               "check qid/docno alignment in the training data")
+        logits = sims.T.masked_fill(~mask.T, -10000.0)                                            # [B, Ntot]
         loss_r = F.cross_entropy(logits, labels)
         loss_m = clustering_loss(d_hat, d)
         loss = loss_r + lambda_mse * loss_m
@@ -538,6 +614,140 @@ class RepCONCTrainer:
         loss.backward()
         optimizer.step()
         return loss.item()
+
+    @staticmethod
+    def _check_stage1_layout(doc_texts: list[str], batch: list[dict],
+                             starts: list[int], Ntot: int) -> None:
+        """Invariants of the candidate layout (cheap, per step):
+
+        * every label (``starts[b]``) is a valid candidate position;
+        * the label of row ``b`` points at row ``b``'s *positive* document
+          (``doc_texts[starts[b]] is batch[b]["pos"]``) — a layout/label
+          mismatch would silently train against the wrong positives.
+        """
+        if not starts or min(starts) < 0 or max(starts) >= Ntot:
+            raise RuntimeError("stage-1 labels out of range: candidate "
+                               f"layout/labels mismatch (starts={starts[:5]}..., Ntot={Ntot})")
+        for b, (s, it) in enumerate(zip(starts, batch)):
+            if doc_texts[s] is not it["pos"]:
+                raise RuntimeError(f"stage-1 candidate layout/labels mismatch: "
+                                   f"label of row {b} does not point at its positive")
+
+    def _stage1_step_gradcache(self, batch: list[dict], optimizer: torch.optim.Optimizer,
+                               temperature: float, lambda_mse: float,
+                               hardneg_topk: int | None, candidate_scope: str,
+                               cache_chunk_size: int) -> float:
+        """One stage-1 step in GradCache mode (the official's memory scheme:
+        the ranking batch is decoupled from the encoder forward batch, so
+        the batch can be much larger than what fits with a single autograd
+        graph).
+
+        * **Phase A** — encode all queries and documents *without*
+          gradients, in ``cache_chunk_size`` chunks; cache the embeddings
+          and save the RNG state of each chunk (so the dropout masks are
+          identical in phase C).
+        * **Phase B** — quantise all documents in a single Sinkhorn batch
+          (no grad) and compute the ranking loss in embedding space on the
+          cached leaves (same masks/top-k as the single-graph step),
+          yielding the embedding gradients.
+        * **Phase C** — re-forward each chunk *with* gradients and step it
+          with its cached embedding gradient (surrogate dot). For
+          documents the cached gradient is applied to BOTH the continuous
+          embedding (encoder, straight-through) and the re-decoded
+          quantised embedding (centroids), plus the *per-chunk* clustering
+          loss — the official's convention, which makes the effective MSE
+          weight ``lambda * Ntot / chunk`` (its chunk is 64 docs, so the
+          script's 1e-4 weighs in at ~0.05-0.08 for batch 4096).
+
+        Peak activation memory is one chunk, independent of the batch.
+        """
+        B = len(batch)
+        C = max(1, int(cache_chunk_size))
+        queries = [it["query"] for it in batch]
+
+        # --- layout (identical to the single-graph step)
+        doc_texts: list[str] = []
+        starts: list[int] = []
+        pos_docnos: list[str | None] = []
+        rand_docnos: list[list[str | None]] = []
+        hard_docnos: list[list[str]] = []
+        hard_cols: list[list[int]] = []
+        for it in batch:
+            starts.append(len(doc_texts))
+            doc_texts.append(it["pos"])
+            pos_docnos.append(it.get("pos_docno"))
+            nds = it.get("neg_docnos") or []
+            for neg in it["negs"]:
+                doc_texts.append(neg)
+            rand_docnos.append([nds[j] if j < len(nds) else None for j in range(len(it["negs"]))])
+            hdn = list(it.get("hardneg_docnos", []))
+            s, nrand = starts[-1], len(it["negs"])
+            hard_cols.append(list(range(s + 1 + nrand, s + 1 + nrand + len(hdn))))
+            for hn_text in it.get("hardneg_texts", []):
+                doc_texts.append(hn_text)
+            hard_docnos.append(hdn)
+        Ntot = len(doc_texts)
+        docnos_flat: list[str | None] = []
+        for b in range(B):
+            docnos_flat.append(pos_docnos[b])
+            docnos_flat.extend(rand_docnos[b])
+            docnos_flat.extend(hard_docnos[b])
+        self._check_stage1_layout(doc_texts, batch, starts, Ntot)
+
+        # --- phase A: no-grad chunked encoding, per-chunk RNG states
+        q_parts, q_states = [], []
+        d_parts, d_states = [], []
+        with torch.no_grad():
+            for i in range(0, B, C):
+                q_states.append(torch.random.get_rng_state_all())
+                q_parts.append(self.model.encode_queries(queries[i:i + C],
+                                                         batch_size=len(queries[i:i + C])))
+            for i in range(0, Ntot, C):
+                d_states.append(torch.random.get_rng_state_all())
+                d_parts.append(self.model.encode_docs(doc_texts[i:i + C],
+                                                      batch_size=len(doc_texts[i:i + C])))
+        q = torch.cat(q_parts, dim=0).detach()      # [B, d]
+        d = torch.cat(d_parts, dim=0).detach()      # [Ntot, d]
+
+        # --- phase B: quantise + ranking loss in embedding space
+        codes = self.pq.quantize(d)                              # [Ntot, M] (no grad)
+        d_hat = self.pq.decode(codes).detach().clone().requires_grad_(True)
+        q_leaf = q.clone().requires_grad_(True)
+        sims = (d_hat @ q_leaf.T) / temperature                  # [Ntot, B]
+        labels = torch.tensor(starts, dtype=torch.long, device=self.device)
+        mask = self._stage1_candidate_mask(batch, starts, pos_docnos, rand_docnos, hard_docnos,
+                                           hard_cols, docnos_flat, sims,
+                                           candidate_scope, hardneg_topk)
+        if not bool(mask[torch.arange(B, device=self.device), labels].all()):
+            raise RuntimeError("stage-1 (gradcache) candidate mask deactivates a row's "
+                               "own positive; check qid/docno alignment in the training data")
+        logits = sims.T.masked_fill(~mask.T, -10000.0)
+        co_loss = F.cross_entropy(logits, labels)
+        co_loss.backward()
+        g_q = q_leaf.grad
+        g_dhat = d_hat.grad
+        with torch.no_grad():
+            # full-batch clustering loss on the cached values (no grad) so
+            # the logged number is comparable to the single-graph step
+            mse_full = clustering_loss(d_hat, d).item()
+
+        # --- phase C: chunked encoder backward + centroid backward
+        optimizer.zero_grad(set_to_none=True)
+        for i, st in enumerate(q_states):
+            torch.random.set_rng_state_all(st)
+            sl = slice(i * C, (i + 1) * C)
+            q_c = self.model.encode_queries(queries[sl], batch_size=len(queries[sl]))
+            (q_c * g_q[sl]).sum().backward()
+        for i, st in enumerate(d_states):
+            torch.random.set_rng_state_all(st)
+            sl = slice(i * C, (i + 1) * C)
+            d_c = self.model.encode_docs(doc_texts[sl], batch_size=len(doc_texts[sl]))
+            d_hat_c = self.pq.decode(codes[sl])
+            surrogate = ((d_c * g_dhat[sl]).sum() + (d_hat_c * g_dhat[sl]).sum()
+                         + lambda_mse * clustering_loss(d_hat_c, d_c))
+            surrogate.backward()
+        optimizer.step()
+        return co_loss.item() + lambda_mse * mse_full
 
     def _stage1_static_mask(self, batch: list[dict], starts: list[int],
                             pos_docnos: list[str | None],
@@ -548,18 +758,20 @@ class RepCONCTrainer:
         """Static candidate mask (doc x query), before the dynamic hard-neg
         top-k. ``scope="own"``: active for query ``b`` are the in-batch
         positives (in-batch negatives) plus row ``b``'s own explicit random
-        and mined hard negatives. ``scope="batch"`` (the official
-        composition): every document of the batch is a candidate for every
-        query, i.e. it additionally includes the other rows' explicit
-        random and mined hard negatives as in-batch negatives.
+        and mined hard negatives. ``scope="batch"``: every document of the
+        batch is a candidate for every query (ablation: the official
+        candidate *population* with no dynamic reduction). ``scope="official"``
+        uses the same population (the official candidate set); the duplicate
+        masking and the dynamic top-k reduction that complete the official
+        objective are applied on top by :meth:`_stage1_candidate_mask`.
 
-        In both scopes, candidate documents that are positives of query
+        In all scopes, candidate documents that are positives of query
         ``b`` (the training qrels ``qid -> positive docnos``) are masked out
-        (false-negative / duplicate mask); the row's own positive (the label)
-        is always kept."""
+        (false-negative masking); the row's own positive (the label) is
+        always kept."""
         B = len(batch)
         Ntot = sum(1 + len(it["negs"]) + len(it.get("hardneg_docnos", [])) for it in batch)
-        if scope == "batch":
+        if scope in ("batch", "official"):
             mask = torch.ones((Ntot, B), dtype=torch.bool, device=self.device)
         else:
             mask = torch.zeros((Ntot, B), dtype=torch.bool, device=self.device)
@@ -596,6 +808,65 @@ class RepCONCTrainer:
                             mask[pos, b] = False
         return mask
 
+    @staticmethod
+    def _duplicate_mask(docnos_flat: list[str | None], starts: list[int],
+                        B: int, device: torch.device) -> torch.Tensor:
+        """``[Ntot, B]`` duplicate mask (the official
+        ``_compute_mask_for_duplicate_negative``): when a docno occurs
+        several times in the batch, every occurrence *after the first* is
+        masked (for all queries), so a document never counts twice in the
+        candidate set. A row's own positive (its label position) is never
+        masked."""
+        Ntot = len(docnos_flat)
+        dup = torch.zeros((Ntot, B), dtype=torch.bool, device=device)
+        pos_positions = set(starts)
+        seen: set[str] = set()
+        for pos, dn in enumerate(docnos_flat):
+            if dn is None:
+                continue
+            if pos in pos_positions:
+                seen.add(dn)          # the label keeps the docno "seen"
+                continue
+            if dn in seen:
+                dup[pos, :] = True
+            else:
+                seen.add(dn)
+        return dup
+
+    def _stage1_candidate_mask(self, batch: list[dict], starts: list[int],
+                               pos_docnos: list[str | None],
+                               rand_docnos: list[list[str | None]],
+                               hard_docnos: list[list[str]],
+                               hard_cols: list[list[int]],
+                               docnos_flat: list[str | None],
+                               sims: torch.Tensor,
+                               candidate_scope: str,
+                               hardneg_topk: int | None) -> torch.Tensor:
+        """The final (doc x query) candidate mask for stage 1, shared by the
+        single-graph and GradCache steps.
+
+        ``scope="official"`` implements the official objective: the
+        candidate *population* is every document of the batch, false-
+        negative and duplicate documents are masked out, and the dynamic
+        top-k keeps, for each query, its positive plus the
+        ``hardneg_topk`` hardest candidates of the *whole* population
+        (in-batch positives of other rows are fair game as negatives).
+        ``scope="own"`` / ``"batch"`` keep the pre-official behaviours
+        (top-k over the row's own mined-hard block only).
+        """
+        mask = self._stage1_static_mask(batch, starts, pos_docnos, rand_docnos,
+                                        hard_docnos, self._qrels_by_qid,
+                                        scope=candidate_scope)
+        if candidate_scope == "official":
+            mask = mask & ~self._duplicate_mask(docnos_flat, starts, len(batch),
+                                                self.device)
+        if candidate_scope == "official":
+            labels = torch.tensor(starts, dtype=torch.long, device=self.device)
+            mask = _stage1_dynamic_topk_mask(sims, mask, labels, hardneg_topk)
+        else:
+            mask = _hardneg_topk_mask(sims, mask, hard_cols, hardneg_topk)
+        return mask
+
     # --------------------------------------------------- stage-1 hard negatives
 
     def _setup_hardnegs(self, items: list[dict], corpus_texts: dict[str, str] | None,
@@ -606,11 +877,12 @@ class RepCONCTrainer:
 
         Mining (the official ``run_extract_hardneg`` convention): top-
         ``hardneg_pool`` retrieval per *unique* query from the warm-up PQ
-        index, minus the query's training positives, then a seeded uniform
-        sample of up to ``hardneg_per_query`` documents. Items without a
-        ``qid``/``pos_docno`` get empty lists (in-batch negatives still
-        apply). The pools are cached in ``hardneg_file`` (``.npz``) and
-        reused when present and consistent.
+        index, minus the query's training positives — the pool is stored in
+        full and up to ``hardneg_per_query`` documents are then sampled
+        *per training row* (a row-seeded RNG; the official resamples per
+        row too). Items without a ``qid``/``pos_docno`` get empty lists
+        (in-batch negatives still apply). The pools are cached in
+        ``hardneg_file`` (``.npz``) and reused when present and consistent.
         """
         K = int(hardneg_per_query)
         if K <= 0:
@@ -653,7 +925,9 @@ class RepCONCTrainer:
                 it["hardneg_texts"] = []
             return
 
-        params = f"M{self.M}_nbits{self.nbits}_pool{hardneg_pool}_k{K}_seed{self.seed}"
+        # v2: the cache holds the full mined pool per query (per-row K
+        # sampling happens below), unlike the v1 single shared sample
+        params = f"M{self.M}_nbits{self.nbits}_pool{hardneg_pool}_k{K}_seed{self.seed}_v2"
         mined = None
         if hardneg_file is not None and os.path.isfile(hardneg_file):
             try:
@@ -675,22 +949,30 @@ class RepCONCTrainer:
                          qids=np.array(qids), docnos=np.ascontiguousarray(mined))
                 logger.info(f"[RepCONC][stage1] saved hard-negative pools to {hardneg_file}")
 
+        # per-row sampling of up to K documents from the query's mined pool
+        # (the official resamples per training row); a row-seeded RNG keeps
+        # it deterministic for a given seed and item order
         missing_texts = 0
-        for it in items:
+        for i, it in enumerate(items):
             qid = it.get("qid")
             docnos: list[str] = []
             texts: list[str] = []
             if qid is not None and qid in qid_row:
-                for p in mined[qid_row[qid]]:
-                    if p < 0:
-                        break
-                    dn = self._docnos[int(p)]
-                    txt = corpus_texts.get(dn) if corpus_texts is not None else None
-                    if txt is None:
-                        missing_texts += 1
-                        continue
-                    docnos.append(dn)
-                    texts.append(txt)
+                avail = [int(p) for p in mined[qid_row[qid]] if p >= 0]
+                if avail:
+                    if len(avail) <= K:
+                        take = avail
+                    else:
+                        rng = np.random.default_rng(self.seed * 1_000_003 + i)
+                        take = [int(x) for x in rng.choice(avail, size=K, replace=False)]
+                    for p in take:
+                        dn = self._docnos[p]
+                        txt = corpus_texts.get(dn) if corpus_texts is not None else None
+                        if txt is None:
+                            missing_texts += 1
+                            continue
+                        docnos.append(dn)
+                        texts.append(txt)
             it["hardneg_docnos"] = docnos
             it["hardneg_texts"] = texts
         if missing_texts:
@@ -703,9 +985,12 @@ class RepCONCTrainer:
     def _mine_hard_negatives(self, qids: list[str], qtext: dict[str, str],
                              pool: int, K: int, encode_batch_size: int) -> np.ndarray:
         """Top-``pool`` retrieval per query from the warm-up PQ index (current
-        codes + centroids), minus the query's training positives, then a
-        seeded uniform sample of up to ``K`` documents per query. Returns
-        ``[len(qids), K]`` int64 *index positions*, ``-1``-padded."""
+        codes + centroids), minus the query's training positives — the
+        official ``run_extract_hardneg`` pool (its ``hardneg.json``). Returns
+        ``[len(qids), min(pool, N)]`` int64 *index positions* in retrieval
+        order, ``-1``-padded. The per-row sampling of up to ``K`` documents
+        happens in :meth:`_setup_hardnegs` (the official resamples per
+        training row, so the pool is stored in full)."""
         ensure_faiss_omp_compat()
         N = len(self._docnos)
         index = faiss.IndexPQ(self.d, self.M, self.nbits, faiss.METRIC_INNER_PRODUCT)
@@ -718,8 +1003,8 @@ class RepCONCTrainer:
         index.ntotal = N
 
         self.model.set_train(False)
-        out = np.full((len(qids), K), -1, dtype=np.int64)
-        rng = np.random.default_rng(self.seed)
+        depth = min(int(pool), N)
+        out = np.full((len(qids), depth), -1, dtype=np.int64)
         try:
             with timer("Stage1 / hard-negative mining"):
                 for start in pt.tqdm(range(0, len(qids), encode_batch_size),
@@ -728,8 +1013,7 @@ class RepCONCTrainer:
                     # no grad here
                     q = self.model.encode_queries([qtext[qid] for qid in chunk],
                                                   batch_size=encode_batch_size)
-                    _, I = index.search(q.detach().cpu().numpy().astype(np.float32),
-                                        min(pool, N))
+                    _, I = index.search(q.detach().cpu().numpy().astype(np.float32), depth)
                     for i, qid in enumerate(chunk):
                         cand = I[i].astype(np.int64)
                         cand = cand[cand >= 0]
@@ -737,8 +1021,6 @@ class RepCONCTrainer:
                                      if dn in self._docno2pos]
                         if qrels_pos:
                             cand = cand[~np.isin(cand, sorted(set(qrels_pos)))]
-                        if cand.size > K:
-                            cand = rng.choice(cand, size=K, replace=False)
                         out[start + i, :cand.size] = cand
         finally:
             self.model.set_train(True)
