@@ -225,6 +225,23 @@ def _stage1_dynamic_topk_mask(sims: torch.Tensor, mask: torch.Tensor,
     return mask & keep
 
 
+def _get_rng_state_all():
+    """The RNG state of the CPU plus all CUDA devices (the state GradCache
+    saves/restores so the phase-A and phase-C dropout masks match). On
+    CPU-only machines (tests) this is just the CPU state."""
+    if torch.cuda.is_available():
+        return torch.cuda.random.get_rng_state_all()
+    return torch.random.get_rng_state()
+
+
+def _set_rng_state_all(state) -> None:
+    """Inverse of :func:`_get_rng_state_all`."""
+    if torch.cuda.is_available():
+        torch.cuda.random.set_rng_state_all(state)
+    else:
+        torch.random.set_rng_state(state)
+
+
 class RepCONCTrainer:
     """Trainer for RepCONC (Zhan et al., WSDM'22).
 
@@ -702,11 +719,11 @@ class RepCONCTrainer:
         d_parts, d_states = [], []
         with torch.no_grad():
             for i in range(0, B, C):
-                q_states.append(torch.random.get_rng_state_all())
+                q_states.append(_get_rng_state_all())
                 q_parts.append(self.model.encode_queries(queries[i:i + C],
                                                          batch_size=len(queries[i:i + C])))
             for i in range(0, Ntot, C):
-                d_states.append(torch.random.get_rng_state_all())
+                d_states.append(_get_rng_state_all())
                 d_parts.append(self.model.encode_docs(doc_texts[i:i + C],
                                                       batch_size=len(doc_texts[i:i + C])))
         q = torch.cat(q_parts, dim=0).detach()      # [B, d]
@@ -738,12 +755,12 @@ class RepCONCTrainer:
         # --- phase C: chunked encoder backward + centroid backward
         optimizer.zero_grad(set_to_none=True)
         for i, st in enumerate(q_states):
-            torch.random.set_rng_state_all(st)
+            _set_rng_state_all(st)
             sl = slice(i * C, (i + 1) * C)
             q_c = self.model.encode_queries(queries[sl], batch_size=len(queries[sl]))
             (q_c * g_q[sl]).sum().backward()
         for i, st in enumerate(d_states):
-            torch.random.set_rng_state_all(st)
+            _set_rng_state_all(st)
             sl = slice(i * C, (i + 1) * C)
             d_c = self.model.encode_docs(doc_texts[sl], batch_size=len(doc_texts[sl]))
             d_hat_c = self.pq.decode(codes[sl])
