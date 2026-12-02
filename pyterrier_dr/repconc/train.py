@@ -204,9 +204,10 @@ def _stage1_dynamic_topk_mask(sims: torch.Tensor, mask: torch.Tensor,
 
     ``sims`` is ``[Ntot, B]`` (doc x query), ``mask`` the static candidate
     mask (already false-negative/duplicate masked) of the same shape, and
-    ``labels[b]`` row ``b``'s positive column. The top-k selection is made
-    on the *detached* similarities (as in the official code); already
-    inactive candidates stay inactive.
+    query ``b``'s positive sits at (row ``labels[b]``, column ``b``) —
+    NB the transposed layout of the official code's ``[B, N]`` matrix.
+    The top-k selection is made on the *detached* similarities (as in the
+    official code); already inactive candidates stay inactive.
     """
     if k is None or k <= 0:
         return mask
@@ -214,12 +215,13 @@ def _stage1_dynamic_topk_mask(sims: torch.Tensor, mask: torch.Tensor,
     Ntot = sims.shape[0]
     if min(k, Ntot - 1) < 1:
         return mask  # no non-positive candidates to reduce
+    rows = torch.arange(B, device=sims.device)
     neg_sims = sims.detach().clone()
     neg_sims.masked_fill_(~mask, -10000.0)
-    neg_sims[torch.arange(B, device=sims.device), labels] = -10000.0
+    neg_sims[labels, rows] = -10000.0      # deactivate each query's positive
     keep = torch.zeros_like(mask)
     keep.scatter_(0, neg_sims.topk(min(k, Ntot - 1), dim=0).indices, True)
-    keep[torch.arange(B, device=sims.device), labels] = True
+    keep[labels, rows] = True              # the positive stays active
     return mask & keep
 
 
@@ -602,7 +604,8 @@ class RepCONCTrainer:
         mask = self._stage1_candidate_mask(batch, starts, pos_docnos, rand_docnos, hard_docnos,
                                            hard_cols, docnos_flat, sims,
                                            candidate_scope, hardneg_topk)
-        if not bool(mask[torch.arange(B, device=self.device), labels].all()):
+        # row b's positive sits at (labels[b], b) in the [Ntot, B] mask
+        if not bool(mask[labels, torch.arange(B, device=self.device)].all()):
             raise RuntimeError("stage-1 candidate mask deactivates a row's own positive; "
                                "check qid/docno alignment in the training data")
         logits = sims.T.masked_fill(~mask.T, -10000.0)                                            # [B, Ntot]
@@ -718,7 +721,8 @@ class RepCONCTrainer:
         mask = self._stage1_candidate_mask(batch, starts, pos_docnos, rand_docnos, hard_docnos,
                                            hard_cols, docnos_flat, sims,
                                            candidate_scope, hardneg_topk)
-        if not bool(mask[torch.arange(B, device=self.device), labels].all()):
+        # row b's positive sits at (labels[b], b) in the [Ntot, B] mask
+        if not bool(mask[labels, torch.arange(B, device=self.device)].all()):
             raise RuntimeError("stage-1 (gradcache) candidate mask deactivates a row's "
                                "own positive; check qid/docno alignment in the training data")
         logits = sims.T.masked_fill(~mask.T, -10000.0)
