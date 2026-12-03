@@ -228,6 +228,78 @@ class TestRepCONCTrainer(unittest.TestCase):
         with np.load(hn_file, allow_pickle=False) as z:
             self.assertTrue(np.array_equal(first, z["docnos"]))
 
+    def test_warmup_cache_roundtrip(self):
+        """A second trainer reuses the cached OPQ+PQ state (rotation,
+        centroids) and the cached codes without retraining."""
+        import pyterrier_dr.repconc.train as repconc_train
+        from unittest import mock
+        t1 = self._trainer()
+        warmup_file = f"{self.tmp}/opq_pq_roundtrip.npz"
+        t1._warmup(warmup_file=warmup_file)
+        self.assertTrue(os.path.isfile(warmup_file))
+        with np.load(warmup_file, allow_pickle=False) as z:
+            self.assertIn(f"sample{NDOCS}", z["params"].tobytes().decode())
+
+        t2 = self._trainer()
+        with mock.patch.object(repconc_train.ProductQuantizerFAISSIndexPQOPQ, "fit",
+                               side_effect=AssertionError(
+                                   "OPQ+PQ was retrained instead of "
+                                   "loaded from the cache")):
+            t2._warmup(warmup_file=warmup_file)
+        np.testing.assert_array_equal(t2._rotation_np, t1._rotation_np)
+        np.testing.assert_array_equal(t2._codes, t1._codes)
+        torch.testing.assert_close(t2.pq.centroids, t1.pq.centroids)
+
+    def test_warmup_cache_inconsistent_params(self):
+        """A different sample size invalidates the cache: the warm-up
+        retrains and overwrites the file. (The sample must stay >= 256:
+        faiss's OPQ rotation clusters 256 centres, so smaller samples
+        cannot train at all.)"""
+        t1 = self._trainer()
+        warmup_file = f"{self.tmp}/opq_pq_mismatch.npz"
+        t1._warmup(sample_size=NDOCS, warmup_file=warmup_file)
+        t2 = self._trainer()
+        t2._warmup(sample_size=300, warmup_file=warmup_file)  # must retrain
+        with np.load(warmup_file, allow_pickle=False) as z:
+            self.assertIn("sample300", z["params"].tobytes().decode())
+
+    def test_warmup_cache_corrupt(self):
+        """A corrupt cache file is skipped (with a warning) and the warm-up
+        retrains over it."""
+        warmup_file = f"{self.tmp}/opq_pq_corrupt.npz"
+        with open(warmup_file, "wb") as f:
+            f.write(b"not an npz file")
+        trainer = self._trainer()
+        trainer._warmup(warmup_file=warmup_file)  # must not raise
+        with np.load(warmup_file, allow_pickle=False) as z:
+            self.assertEqual(z["rotation"].shape, (D, D))
+            self.assertEqual(z["centroids"].shape, (M, 2 ** NBITS, D // M))
+
+    def test_warmup_cache_codes_missing(self):
+        """A rotation+centroids-only cache still skips the OPQ+PQ training;
+        the codes are recomputed and the cache re-saved complete."""
+        import pyterrier_dr.repconc.train as repconc_train
+        from unittest import mock
+        t1 = self._trainer()
+        warmup_file = f"{self.tmp}/opq_pq_nocodes.npz"
+        t1._warmup(warmup_file=warmup_file)
+        # strip the codes key, keeping params/fingerprint/rotation/centroids
+        stripped = f"{self.tmp}/opq_pq_nocodes_stripped.npz"
+        with np.load(warmup_file, allow_pickle=False) as z:
+            np.savez(stripped, params=z["params"], fingerprint=z["fingerprint"],
+                     rotation=z["rotation"], centroids=z["centroids"])
+        os.replace(stripped, warmup_file)
+
+        t2 = self._trainer()
+        with mock.patch.object(repconc_train.ProductQuantizerFAISSIndexPQOPQ, "fit",
+                               side_effect=AssertionError(
+                                   "OPQ+PQ was retrained instead of "
+                                   "loaded from the cache")):
+            t2._warmup(warmup_file=warmup_file)
+        np.testing.assert_array_equal(t2._codes, t1._codes)
+        with np.load(warmup_file, allow_pickle=False) as z:
+            self.assertIn("codes", z)  # the cache was completed
+
     def test_stage1_false_negative_mask(self):
         """A document that is a positive of the row's query (training qrels)
         is masked as an in-batch / explicit / mined candidate."""

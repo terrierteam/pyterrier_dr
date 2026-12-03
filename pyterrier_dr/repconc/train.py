@@ -74,6 +74,7 @@ Conventions and documented deviations:
 """
 
 import atexit
+import hashlib
 import logging
 import math
 import os
@@ -325,10 +326,21 @@ class RepCONCTrainer:
 
     # ------------------------------------------------------------------ warm-up
 
-    def _warmup(self, sample_size: int = 10_000) -> None:
+    def _warmup(self, sample_size: int = 10_000, warmup_file: str | None = None) -> None:
         """Learn the initial OPQ rotation and PQ centroids (faiss OPQ+PQ on a
         random corpus sample), initialise :attr:`model`, and compute the
-        full-corpus argmin codes. Reuses the JPQ warm-up implementation."""
+        full-corpus argmin codes. Reuses the JPQ warm-up implementation.
+
+        ``warmup_file`` (``.npz``) caches the warm-up state — the OPQ
+        rotation, the PQ centroids and the full-corpus argmin codes — so a
+        rerun of the same index/geometry skips the ~19 min OPQ+PQ training
+        (copy the file into a fresh target dir to reuse across runs, the
+        same convention as the hard-negative pool). It is loaded when
+        present and consistent (identical metadata and corpus fingerprint);
+        otherwise it is written after (re)training. A cache holding the
+        rotation + centroids but no codes still skips the OPQ+PQ training —
+        the codes are recomputed and the cache completed.
+        """
         ensure_faiss_omp_compat()
         if self.model is not None:
             return
@@ -343,22 +355,94 @@ class RepCONCTrainer:
         sample_size = min(sample_size, N)
         rng = np.random.default_rng(self.seed)
         sample_ids = np.sort(rng.choice(N, size=sample_size, replace=False))
-        logger.info(f"[Warmup] training OPQ+PQ (M={self.M}, Ks={self.Ks}) on {sample_size} of {N} docs")
-        pq_opq = ProductQuantizerFAISSIndexPQOPQ(self.M, Ks=self.Ks)
-        with timer("Warmup / OPQ+PQ train"):
-            pq_opq.fit(self._corpus_vecs[sample_ids])
-        self._rotation_np = np.ascontiguousarray(pq_opq.opq, dtype=np.float32)
-        centroids = np.ascontiguousarray(pq_opq.centroids, dtype=np.float32)
+        # identity of the warm-up inputs (exact) + a probe of their content
+        params = (f"M{self.M}_nbits{self.nbits}_d{d}_N{N}_"
+                  f"seed{self.seed}_sample{sample_size}_v1")
+        fingerprint = self._warmup_sample_fingerprint(sample_ids)
 
+        rotation_np, centroids, codes = self._load_warmup_cache(
+            warmup_file, params, fingerprint)
+        # whether the steps below compute anything new (retraining, or
+        # recomputing codes for a rotation+centroids-only cache)
+        computed_new = rotation_np is None or codes is None
+        if rotation_np is None:
+            logger.info(f"[Warmup] training OPQ+PQ (M={self.M}, Ks={self.Ks}) on "
+                        f"{sample_size} of {N} docs")
+            pq_opq = ProductQuantizerFAISSIndexPQOPQ(self.M, Ks=self.Ks)
+            with timer("Warmup / OPQ+PQ train"):
+                pq_opq.fit(self._corpus_vecs[sample_ids])
+            rotation_np = np.ascontiguousarray(pq_opq.opq, dtype=np.float32)
+            centroids = np.ascontiguousarray(pq_opq.centroids, dtype=np.float32)
+        if codes is None:
+            with timer("Warmup / full-corpus argmin codes"):
+                codes = _argmin_codes_np(self._corpus_vecs @ rotation_np, centroids)
+        if warmup_file is not None and computed_new:
+            self._save_warmup_cache(warmup_file, params, fingerprint,
+                                    rotation_np, centroids, codes)
+
+        self._rotation_np = rotation_np
         self.pq = RepCONCPQ(
             centroids=torch.from_numpy(centroids).to(self.device),
-            rotation=torch.from_numpy(self._rotation_np).to(self.device),
+            rotation=torch.from_numpy(rotation_np).to(self.device),
             epsilon=self.sk_epsilon, iters=self.sk_iters, use_constraint=True)
         self.model = RepCONCModel(self.biencoder, self.pq).to(self.device)
-
-        with timer("Warmup / full-corpus argmin codes"):
-            self._codes = _argmin_codes_np(self._corpus_vecs @ self._rotation_np, centroids)
+        self._codes = codes
         logger.info(f"[Warmup] codes {self._codes.shape} {self._codes.dtype}")
+
+    def _warmup_sample_fingerprint(self, sample_ids: np.ndarray,
+                                   probe_rows: int = 10_000) -> str:
+        """sha256 over a deterministic strided probe of the warm-up sample.
+
+        The sample can be the whole corpus (~27 GB for the 8.8M-doc MS MARCO
+        index), so hashing every row is impractical; up to ``probe_rows``
+        evenly spaced rows pin the sampled content against any realistic
+        corpus change, while the exact (M, nbits, d, N, seed, sample_size)
+        metadata stored alongside pins the rest.
+        """
+        stride = max(1, len(sample_ids) // probe_rows)
+        probe = self._corpus_vecs[sample_ids[::stride]]
+        return hashlib.sha256(np.ascontiguousarray(probe).tobytes()).hexdigest()
+
+    def _load_warmup_cache(self, warmup_file: str | None, params: str,
+                           fingerprint: str) -> tuple[np.ndarray | None,
+                                                      np.ndarray | None,
+                                                      np.ndarray | None]:
+        """Load ``(rotation, centroids, codes)`` from ``warmup_file`` when
+        present, consistent (matching ``params`` and corpus ``fingerprint``)
+        and readable. Returns ``(None, None, None)`` on any miss so the
+        caller retrains; a file lacking ``codes`` still yields the rotation
+        and centroids (the caller recomputes the codes)."""
+        if warmup_file is None or not os.path.isfile(warmup_file):
+            return None, None, None
+        try:
+            with np.load(warmup_file, allow_pickle=False) as z:
+                if z["params"].tobytes().decode() != params or \
+                        z["fingerprint"].tobytes().decode() != fingerprint:
+                    logger.warning(f"[Warmup] warm-up cache {warmup_file} is inconsistent "
+                                   f"(params or corpus fingerprint mismatch); retraining")
+                    return None, None, None
+                rotation = np.ascontiguousarray(z["rotation"], dtype=np.float32)
+                centroids = np.ascontiguousarray(z["centroids"], dtype=np.float32)
+                codes = z["codes"] if "codes" in z else None
+                logger.info(f"[Warmup] reusing cached OPQ+PQ state from {warmup_file}"
+                            + ("" if codes is not None else " (codes missing; recomputing)"))
+                return rotation, centroids, codes
+        except Exception as e:  # corrupt/foreign cache: retrain
+            logger.warning(f"[Warmup] could not load warm-up cache {warmup_file} "
+                           f"({e}); retraining")
+            return None, None, None
+
+    def _save_warmup_cache(self, warmup_file: str, params: str, fingerprint: str,
+                           rotation: np.ndarray, centroids: np.ndarray,
+                           codes: np.ndarray) -> None:
+        d = os.path.dirname(warmup_file)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        np.savez(warmup_file, params=params.encode(), fingerprint=fingerprint.encode(),
+                 rotation=np.ascontiguousarray(rotation, dtype=np.float32),
+                 centroids=np.ascontiguousarray(centroids, dtype=np.float32),
+                 codes=np.ascontiguousarray(codes))
+        logger.info(f"[Warmup] saved OPQ+PQ state + codes to {warmup_file}")
 
     # --------------------------------------------------------------- stage 1
 
@@ -387,6 +471,7 @@ class RepCONCTrainer:
         hardneg_per_query: int = 11,
         valid_topk: int = 100,
         hardneg_file: str | None = None,
+        warmup_file: str | None = None,
         candidate_scope: str = "own",
         use_gradcache: bool = False,
         cache_chunk_size: int = 64,
@@ -451,6 +536,10 @@ class RepCONCTrainer:
             hardneg_file: where to cache the mined hard-negative pools
                 (``.npz``); loaded if present and consistent, written
                 otherwise. If None, no caching.
+            warmup_file: where to cache the OPQ+PQ warm-up state (``.npz``;
+                rotation, centroids and full-corpus codes) for reuse across
+                runs — see :meth:`_warmup`. Only used if the warm-up has not
+                already been performed (e.g. via :meth:`fit`).
             candidate_scope: which documents of the batch are candidates in
                 each query's ranking loss. ``"own"`` (default): the in-batch
                 positives, the row's own explicit negatives and its mined
@@ -476,7 +565,7 @@ class RepCONCTrainer:
             The best validation metric achieved (``-inf`` if no eval data).
         """
         if self.model is None:
-            self._warmup()
+            self._warmup(warmup_file=warmup_file)
         if lambda_mse is None:
             lambda_mse = paper_lambda(self.M)
         if candidate_scope not in ("own", "batch", "official"):
@@ -1106,6 +1195,7 @@ class RepCONCTrainer:
         checkpoint_dir: str | None = None,
         resume: bool = False,
         encode_batch_size: int = 256,
+        warmup_file: str | None = None,
     ) -> float:
         """Stage-2 training: fixed codes, dynamic negatives, ranking loss only.
 
@@ -1130,14 +1220,14 @@ class RepCONCTrainer:
             dynamic_negs: dynamic negatives per query. Defaults to 200 (the
                 official finetune script's value).
             eval_queries / eval_qrels / valid_every / patience / metric /
-            checkpoint_dir / resume / encode_batch_size: as in
+            checkpoint_dir / resume / encode_batch_size / warmup_file: as in
             :meth:`train_stage1`.
 
         Returns:
             The best validation metric achieved (``-inf`` if no eval data).
         """
         if self.model is None:
-            self._warmup()
+            self._warmup(warmup_file=warmup_file)
         items = normalize_stage2(pairs)
         if not items:
             raise ValueError("stage 2 training data is empty")
@@ -1418,7 +1508,7 @@ class RepCONCTrainer:
                 with torch.no_grad():
                     x = self._corpus_vecs[self._val_positions].copy()
                     rows = [r for r, t in enumerate(self._val_texts) if t is not None]
-                    for i in range(0, len(rows), 256):
+                    for i in pt.tqdm(range(0, len(rows), 256), desc="chunk"):
                         sel = rows[i:i + 256]
                         # no grad here
                         emb = self.biencoder.encode_docs_torch(
@@ -1448,6 +1538,7 @@ class RepCONCTrainer:
         stage2_pairs: Iterable[dict] | None = None,
         *,
         pq_sample_size: int = 10_000,
+        warmup_file: str | None = None,
         stage1_kwargs: dict | None = None,
         stage2_kwargs: dict | None = None,
     ) -> None:
@@ -1459,11 +1550,13 @@ class RepCONCTrainer:
             stage2_pairs: stage-2 (query, docno) pairs (see
                 :meth:`train_stage2`). If None, stage 2 is skipped.
             pq_sample_size: corpus sample size for the OPQ+PQ warm-up.
+            warmup_file: where to cache the OPQ+PQ warm-up state (``.npz``)
+                for reuse across runs — see :meth:`_warmup`.
             stage1_kwargs / stage2_kwargs: keyword arguments passed to
                 :meth:`train_stage1` / :meth:`train_stage2`.
         """
         start_time = time.time()
-        self._warmup(sample_size=pq_sample_size)
+        self._warmup(sample_size=pq_sample_size, warmup_file=warmup_file)
         self.train_stage1(triples, **(stage1_kwargs or {}))
         if stage2_pairs is not None:
             self.train_stage2(stage2_pairs, **(stage2_kwargs or {}))

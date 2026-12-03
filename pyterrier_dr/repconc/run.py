@@ -421,6 +421,14 @@ if __name__ == "__main__":
 
     t = RepCONCTrainer(model, index, M=train.M, nbits=train.nbits)
 
+    # cache the OPQ+PQ warm-up state (rotation + centroids + full-corpus
+    # codes) in the (shared) target dir, so a rerun of the same
+    # index/geometry skips the ~19 min OPQ+PQ training; copy the file into
+    # a fresh target dir to reuse across runs (like the hard-negative pool)
+    warmup_file = os.path.join(data.target_dir,
+                               f"opq_pq_M{train.M}_nbits{train.nbits}_"
+                               f"seed{t.seed}_sample{min(train.pq_sample_size, len(index))}.npz")
+
     stage1_kwargs: dict[str, Any] = dict(
         batch_size=train.stage1_batch_size,
         epochs=train.stage1_epochs,
@@ -474,6 +482,7 @@ if __name__ == "__main__":
             _triples_iter(*_rebuild_iters(data.train_ds, train.pairs_cap), texts, train.pairs_cap),
             stage2_pairs=_pairs_iter(*_rebuild_iters(data.train_ds, train.pairs_cap), train.pairs_cap),
             pq_sample_size=train.pq_sample_size,
+            warmup_file=warmup_file,
             stage1_kwargs=stage1_kwargs,
             stage2_kwargs=stage2_kwargs,
         )
@@ -481,6 +490,7 @@ if __name__ == "__main__":
         t.fit(
             _triples_iter(*_rebuild_iters(data.train_ds, train.pairs_cap), texts, train.pairs_cap),
             pq_sample_size=train.pq_sample_size,
+            warmup_file=warmup_file,
             stage1_kwargs=stage1_kwargs,
         )
 
