@@ -28,13 +28,13 @@ class KannoloRetriever(pt.Transformer):
         if len(df) == 0:
             return result.to_df(df)
 
-        qvecs = np.vstack(df['query_vec'].values).flatten()
+        qvecs = np.ascontiguousarray(np.vstack(df['query_vec'].values), dtype=np.float32)
         k = min(self.num_results, len(self.docnos))
         num_q = len(df)
-        all_scores, all_docids = self.kindex.batch_search(qvecs, k=k, ef_search=self.ef_search, early_exit_threshold=self.early_exit_threshold, num_threads=self.num_threads)
-        assert all_scores.shape[0] == num_q * k, f"Expected {num_q}*{k}={num_q * k} scores, but got {all_scores.shape[0]}"
-        all_scores = all_scores.reshape(num_q, k)
-        all_docids = all_docids.reshape(num_q, k)
+        # with metric="ip", kannolo returns inner products (higher is better), best first;
+        # missing results are padded with id -1
+        all_scores, all_docids = self.kindex.search(qvecs, k=k, ef_search=self.ef_search, early_exit_threshold=self.early_exit_threshold, num_threads=self.num_threads)
+        assert all_scores.shape == (num_q, k), f"Expected scores of shape {(num_q, k)}, but got {all_scores.shape}"
 
         for i in range(num_q):
             scores = all_scores[i]
@@ -110,20 +110,24 @@ def _kannolo_retr_hsnw(self, m: int = 32, ef_construction: int = 200, ef_search:
     """
     assert_kannolo()
     _citation_license()
-    from kannolo import DensePlainHNSW
-    
-    docnos, dvecs, meta = self.payload(return_docnos=True, return_dvecs=True)
+    import kannolo
+
+    docnos, dvecs, _ = self.payload(return_docnos=True, return_dvecs=True)
     index_name = f'kannolo_hnsw-{m}_ef-{ef_construction}'
-    index_path = os.path.join(str(self.index_path), index_name)
+    # The .kannolo suffix distinguishes files in the kannolo>=0.18 format from those written by
+    # older versions (DensePlainHNSW), which kannolo.load cannot read.
+    index_path = os.path.join(str(self.index_path), f'{index_name}.kannolo')
     if index_name not in self._cache:
         if not os.path.exists(index_path):
-            # we need to provide 1D array to kannolo, so we flatten the 2D array of document vectors into a 1D array.
-            # this doesnt result in the index being loaded into memory.
-            dvecs = dvecs.view(np.ndarray).reshape(-1)
-            kindex = DensePlainHNSW.build_from_array(dvecs, m=m, ef_construction=ef_construction, dim=meta['vec_size'], metric="dotproduct")
+            kindex = kannolo.build(
+                dvecs.view(np.ndarray),
+                metric="ip",
+                encoder=kannolo.Plain("f16"),
+                index=kannolo.HNSW(m=m, ef_construction=ef_construction),
+            )
             kindex.save(index_path)
         else:
-            kindex = DensePlainHNSW.load(index_path, metric="dotproduct")
+            kindex = kannolo.load(index_path)
         self._cache[index_name] = kindex
     else:
         kindex = self._cache[index_name]
