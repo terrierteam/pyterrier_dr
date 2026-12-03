@@ -1,5 +1,6 @@
 import logging
 import os
+from pathlib import Path
 from typing import Callable, Literal
 from ir_measures import RR, Recall, nDCG
 import numpy as np
@@ -49,7 +50,8 @@ class JPQTrainer:
     Call :meth:`fit` to train JPQ. Then call :meth:`jpq_index` to save the resulting :class:`JPQIndex`.
 
     Args:
-        backbone_model (BiEncoder): The query encoder to be trained.
+        backbone_model (BiEncoder | None): The query encoder to be trained.
+            None is permitted when fitting with ``pq_only=True``.
         index (FlexIndex): The document index for training PQ centroids.
         device (str): Device. If None, an available device is selected automatically.
         pq_impl (Literal['faiss','sklearn','faiss2', 'faiss2opq'], optional):
@@ -78,7 +80,7 @@ class JPQTrainer:
 
     def __init__(
         self,
-        backbone_model : BiEncoder, # the backbone biencoder model
+        backbone_model : BiEncoder | None, # the backbone biencoder model
         index: FlexIndex, # the index with documents
         device = None,
         pq_impl: Literal['faiss','sklearn','faiss2', 'faiss2opq'] = 'sklearn', # the PQ implementation
@@ -509,9 +511,18 @@ class JPQTrainer:
 
         """
         start_time = time.time()
+        if self.query_encoder is None and not pq_only:
+            raise ValueError("backbone_model is required unless pq_only=True")
         selected_docnos, selected_docids, docno2pos, needs_filtered = get_pq_training_dataset(self.index, docid_subset)
         codes, centroids, pq = self._compute_PQ(pq_sample_size, selected_docids, self.index.payload()[1])
         self.pq = pq
+        if self.query_encoder is None:
+            self.fitted = True
+            self.training_setup = "full_index" if docid_subset is None else "docid_subset"
+            if docid_subset is None:
+                self.codes = codes
+            logger.info("[JPQTrainer] PQ-only mode: skipping training loop.")
+            return
         if hasattr(self.pq, "opq"):
             logger.info("[JPQTrainer] using OPQ rotation matrix")
             # TODO: consider if R should be trainable 
@@ -568,11 +579,12 @@ class JPQTrainer:
         logger.info(f"Total training time {(end_time-start_time)} seconds")
 
     def _jpq_index(self, 
-                   dest : str, 
+                   dest : str | Path,
                    centroids : np.ndarray,
                    docnos : np.ndarray, 
                    codes : np.ndarray,
-                   opq_R : np.ndarray = None) -> JPQIndex:
+                   opq_R : np.ndarray = None,
+                   mode: IndexingMode = IndexingMode.overwrite) -> JPQIndex:
         """
         Builds an index using the provided centroid embeddings, for the provided docnos and codes 
         """
@@ -582,16 +594,25 @@ class JPQTrainer:
             docnos,
             codes,
             centroids,
-            mode=IndexingMode.overwrite,
+            mode=mode,
             opq=opq_R
         )
 
-    def jpq_index(self, dest : str) -> JPQIndex:
-        """Return a JPQIndex using the final fitted JPQ model for all documents in the final index"""
+    def jpq_index(self, dest: str | Path, mode: IndexingMode = IndexingMode.overwrite) -> JPQIndex:
+        """Save a JPQIndex for all documents in the original index.
+
+        Args:
+            dest (str | Path): Destination path.
+            mode (IndexingMode, optional): How to handle an existing path.
+                Defaults to :attr:`IndexingMode.overwrite`.
+        """
         if not self.fitted:
             raise ValueError("JPQTrainer not fitted")
         
-        centroids = torch.stack([ self.model.passage.sub_embeddings[m].weight for m in range(self.M) ]).detach().cpu().numpy() # type: ignore [M, Ks, dsub]
+        if self.query_encoder is None:
+            centroids = self.pq.centroids
+        else:
+            centroids = torch.stack([ self.model.passage.sub_embeddings[m].weight for m in range(self.M) ]).detach().cpu().numpy() # type: ignore [M, Ks, dsub]
         
         # information from the original index
         docnos, original_embs, _ = self.index.payload(return_docnos=True, return_dvecs=True)
@@ -605,7 +626,7 @@ class JPQTrainer:
 
         opq : None | np.ndarray = None
         if hasattr(self.pq, "opq"):
-            opq = self.model.query.R.data.detach().cpu().numpy()
+            opq = self.pq.opq if self.query_encoder is None else self.model.query.R.data.detach().cpu().numpy()
         
-        logger.info("Generating final JPQIndex at " + dest)
-        return self._jpq_index(dest, centroids, docnos.fwd, all_codes, opq_R=opq)
+        logger.info(f"Generating final JPQIndex at {dest}")
+        return self._jpq_index(dest, centroids, docnos.fwd, all_codes, opq_R=opq, mode=mode)

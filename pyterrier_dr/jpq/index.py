@@ -121,6 +121,42 @@ class JPQIndex(pt.Artifact):
     def __len__(self) -> int:
         return self.meta.doc_count
 
+    @staticmethod
+    def build_pq_index(
+        index: FlexIndex,
+        path: str | Path,
+        M: int,
+        nbits: int,
+        OPQ: bool = True,
+        pq_sample_size: int | None = None,
+    ) -> "JPQIndex":
+        """Build a PQ index from a FlexIndex without joint training.
+
+        Args:
+            index (FlexIndex): Index containing the document vectors.
+            path (str | Path): New path for the resulting index.
+            M (int): Number of subquantizers; must divide the vector dimension.
+            nbits (int): Bits per subquantizer (4 to 16).
+            OPQ (bool, optional): Learn an OPQ rotation. Defaults to True.
+            pq_sample_size (int | None, optional): Number of vectors to sample
+                for training. None uses all documents. Defaults to None.
+        """
+        from .train import JPQTrainer
+
+        if Path(path).exists():
+            raise RuntimeError(f'Index already exists at {path}')
+        if pq_sample_size is not None and pq_sample_size <= 0:
+            raise ValueError("pq_sample_size must be positive")
+        if len(index) == 0:
+            raise ValueError("Cannot train PQ on an empty index")
+
+        trainer = JPQTrainer(
+            None, index, M=M, nbits=nbits,
+            pq_impl='faiss2opq' if OPQ else 'faiss2',
+        )
+        trainer.fit([], pq_sample_size=len(index) if pq_sample_size is None else pq_sample_size, pq_only=True)
+        return trainer.jpq_index(path, mode=IndexingMode.create)
+
 
     @staticmethod
     def build(
