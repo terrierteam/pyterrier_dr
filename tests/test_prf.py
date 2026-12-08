@@ -1,10 +1,95 @@
 import unittest
 import numpy as np
 import pandas as pd
+import pyterrier as pt
 from pyterrier_dr import AveragePrf, VectorPrf
 
 
 class TestModels(unittest.TestCase):
+
+    def test_document_weights(self):
+        inp = pd.DataFrame([
+            ['q1', np.array([3., 6.]), 'd1', np.array([2., 0.]), 2.],
+            ['q1', np.array([3., 6.]), 'd2', np.array([0., 4.]), 1.],
+            ['q1', np.array([3., 6.]), 'd3', np.array([100., 100.]), 100.],
+            ['q2', np.array([1., 2.]), 'd4', np.array([4., 8.]), 3.],
+        ], columns=['qid', 'query_vec', 'docno', 'doc_vec', 'score'])
+        softmax_first = np.exp(0.5) / (np.exp(0.5) + 1)
+        weights = {
+            'uniform': (1., 1., 1.),
+            'scores': (2., 1., 3.),
+            'max': (1., 0.5, 1.),
+            'sum': (2 / 3, 1 / 3, 1.),
+            'softmax': (softmax_first, 1 - softmax_first, 1.),
+        }
+        for cls in (VectorPrf, AveragePrf):
+            for mode, (w1, w2, w3) in weights.items():
+                with self.subTest(cls=cls.__name__, mode=mode):
+                    prf = cls(k=2, doc_weights=mode, temperature=2.)
+                    out = prf(inp).set_index('qid')
+                    q1_docs = np.array([2 * w1, 4 * w2])
+                    q2_docs = np.array([4 * w3, 8 * w3])
+                    if cls is VectorPrf:
+                        expected_q1 = np.array([3., 6.]) + 0.2 * q1_docs / 2
+                        expected_q2 = np.array([1., 2.]) + 0.2 * q2_docs
+                    else:
+                        expected_q1 = (np.array([3., 6.]) + q1_docs) / 3
+                        expected_q2 = (np.array([1., 2.]) + q2_docs) / 2
+                    np.testing.assert_allclose(out.loc['q1', 'query_vec'], expected_q1)
+                    np.testing.assert_allclose(out.loc['q2', 'query_vec'], expected_q2)
+
+    def test_document_weight_errors(self):
+        inp = pd.DataFrame([
+            ['q1', np.array([1., 2.]), 'd1', np.array([2., 3.]), 1.],
+            ['q1', np.array([1., 2.]), 'd2', np.array([3., 4.]), -1.],
+        ], columns=['qid', 'query_vec', 'docno', 'doc_vec', 'score'])
+        for cls in (VectorPrf, AveragePrf):
+            with self.subTest(cls=cls.__name__, error='unknown mode'):
+                with self.assertRaises(ValueError):
+                    cls(doc_weights='unknown')
+                with self.assertRaises(ValueError):
+                    cls(doc_weights='direct')
+            for temperature in (0., -1., np.inf, np.nan):
+                with self.subTest(cls=cls.__name__, temperature=temperature):
+                    with self.assertRaises(ValueError):
+                        cls(doc_weights='softmax', temperature=temperature)
+            with self.subTest(cls=cls.__name__, error='zero sum'):
+                with self.assertRaises(Exception) as caught:
+                    cls(doc_weights='sum')(inp)
+                self.assertIsInstance(caught.exception.__cause__, ValueError)
+                self.assertIn('denominator', str(caught.exception.__cause__))
+            with self.subTest(cls=cls.__name__, error='zero max'):
+                with self.assertRaises(Exception) as caught:
+                    cls(doc_weights='max')(inp.assign(score=[0., -1.]))
+                self.assertIsInstance(caught.exception.__cause__, ValueError)
+                self.assertIn('denominator', str(caught.exception.__cause__))
+            with self.subTest(cls=cls.__name__, error='non-finite scores'):
+                with self.assertRaises(Exception) as caught:
+                    cls(doc_weights='scores')(inp.assign(score=[np.nan, 1.]))
+                self.assertIsInstance(caught.exception.__cause__, ValueError)
+                self.assertIn('finite', str(caught.exception.__cause__))
+            with self.subTest(cls=cls.__name__, error='missing score'):
+                with self.assertRaises(Exception) as caught:
+                    cls(doc_weights='scores')(inp.drop(columns='score'))
+                self.assertIsInstance(caught.exception.__cause__, pt.validate.InputValidationError)
+
+    def test_softmax_large_scores(self):
+        inp = pd.DataFrame([
+            ['q1', np.array([0., 0.]), 'd1', np.array([1., 0.]), 1001.],
+            ['q1', np.array([0., 0.]), 'd2', np.array([0., 1.]), 1000.],
+        ], columns=['qid', 'query_vec', 'docno', 'doc_vec', 'score'])
+        expected = np.array([np.e / (np.e + 1), 1 / (np.e + 1)])
+        np.testing.assert_allclose(VectorPrf(beta=1., doc_weights='softmax')(inp)['query_vec'].iloc[0], expected / 2)
+        np.testing.assert_allclose(AveragePrf(doc_weights='softmax')(inp)['query_vec'].iloc[0], expected / 3)
+
+    def test_average_prf_no_feedback_documents(self):
+        inp = pd.DataFrame([
+            ['q1', np.array([1., 2.]), 'd1', np.array([3., 4.]), 1.],
+        ], columns=['qid', 'query_vec', 'docno', 'doc_vec', 'score'])
+        for mode in ('uniform', 'scores', 'softmax', 'max', 'sum'):
+            with self.subTest(mode=mode):
+                out = AveragePrf(k=0, doc_weights=mode)(inp)
+                np.testing.assert_array_equal(out['query_vec'].iloc[0], np.array([1., 2.]))
 
     def test_average_prf(self):
         prf = AveragePrf()
